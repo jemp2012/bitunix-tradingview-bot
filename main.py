@@ -142,8 +142,17 @@ def set_leverage(symbol, leverage):
     }, auth=True)
     return result and result.get('code') == 0
 
-def place_order(symbol, side, qty):
-    print(f"📤 Colocando orden {side} de {qty} {symbol}...")
+def place_order(symbol, side, qty, price=None, time_in_force='GTC'):
+    """
+    Coloca una orden en Bitunix.
+    - Si price=None  -> MARKET (comportamiento original)
+    - Si price dado  -> LIMIT al precio exacto de la señal
+    - time_in_force: 'GTC' (queda abierta hasta llenarse o cancelarse)
+                     'IOC' (solo ejecuta lo que pueda ya, cancela el resto)
+    """
+    order_type = 'MARKET' if price is None else 'LIMIT'
+    print(f"📤 Colocando orden {order_type} {side} de {qty} {symbol}" + 
+          (f" @ {price}" if price else " (mercado)") + "...")
     
     symbol_variations = [
         symbol,
@@ -165,6 +174,11 @@ def place_order(symbol, side, qty):
         str(int(qty) + 10),
     ]
     
+    # Redondear el precio de LIMIT a la precisión del símbolo
+    if price is not None:
+        precision = get_price_precision(price)
+        price = round(price, precision)
+    
     for sym in symbol_variations:
         for qty_str in qty_variations:
             if float(qty_str) <= 0:
@@ -175,14 +189,20 @@ def place_order(symbol, side, qty):
                 'qty': qty_str,
                 'side': side,
                 'tradeSide': 'OPEN',
-                'orderType': 'MARKET'
+                'orderType': order_type
             }
+            
+            # Solo LIMIT necesita precio y vigencia
+            if order_type == 'LIMIT':
+                data['price'] = str(price)
+                data['timeInForce'] = time_in_force
             
             result = bitunix_request('POST', '/api/v1/futures/trade/place_order', 
                                     data=data, auth=True, max_retries=1)
             
             if result and result.get('code') == 0:
-                print(f"✅ ¡ORDEN EJECUTADA con {sym} qty={qty_str}!")
+                print(f"✅ ¡ORDEN {order_type} COLOCADA con {sym} qty={qty_str}" + 
+                      (f" @ {price}!" if price else "!"))
                 return result.get('data'), sym
             else:
                 error_msg = result.get('msg', 'Unknown') if result else 'Sin respuesta'
