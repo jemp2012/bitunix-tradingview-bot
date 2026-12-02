@@ -659,12 +659,17 @@ def calculate_quantity(balance, entry_price, percent, leverage):
     quantity = buying_power / entry_price
     return round(quantity, 3)
 
-def execute_order(action, raw_symbol, entry_price, swing_price=None):
+def execute_order(action, raw_symbol, entry_price, swing_price=None, order_type='MARKET'):
+    """
+    Ejecuta una orden con soporte para LIMIT + timeout.
+    order_type: 'MARKET' (ejecución inmediata) o 'LIMIT' (espera llenado)
+    """
     try:
         print(f"\n{'='*60}")
         print(f"🚀 Ejecución: {action} {raw_symbol} @ {entry_price}")
+        print(f"   Tipo orden: {order_type}")
         if swing_price:
-            print(f"   📍 SFP Mecha: {swing_price}")
+            print(f"   📍 SFP Mecha (SL): {swing_price}")
         print(f"{'='*60}\n")
         
         symbol = convert_symbol(raw_symbol)
@@ -688,32 +693,92 @@ def execute_order(action, raw_symbol, entry_price, swing_price=None):
         quantity = calculate_quantity(balance, float(entry_price), POSITION_SIZE_PERCENT, LEVERAGE)
         print(f"💰 Cantidad: {quantity}")
         
-        print("🚀 EJECUTANDO ORDEN...")
         side = 'BUY' if action == 'LONG' else 'SELL'
-        order_result, used_symbol = place_order(symbol, side, quantity)
         
-        if order_result:
-            print("⏳ Esperando 2s...")
-            time.sleep(2)
+        # ═══════════════════════════════════════════════════════════════════
+        # LÓGICA LIMIT CON TIMEOUT
+        # ═══════════════════════════════════════════════════════════════════
+        if order_type == 'LIMIT':
+            print(f"⏳ Colocando orden LIMIT @ {entry_price} (timeout: {LIMIT_TIMEOUT_MINUTES} min)")
+            order_result, used_symbol = place_order(symbol, side, quantity, price=float(entry_price))
+            
+            if not order_result:
+                print(f"❌ No se pudo colocar la orden LIMIT")
+                return
+            
+            order_id = order_result.get('orderId') or order_result.get('id')
+            print(f"📋 Order ID: {order_id}")
+            
+            # Esperar a que se llene
+            timeout_seconds = LIMIT_TIMEOUT_MINUTES * 60
+            start_time = time.time()
+            filled = False
+            filled_qty = 0
+            
+            while (time.time() - start_time) < timeout_seconds:
+                status, filled_qty = get_order_status(used_symbol, order_id)
+                
+                if status in ['FILLED', 'PARTIALLY_FILLED'] and filled_qty > 0:
+                    print(f"✅ ¡Orden LIMIT llenada! Qty: {filled_qty}")
+                    filled = True
+                    break
+                elif status == 'CANCELED':
+                    print(f"⚠️ Orden cancelada por el exchange")
+                    return
+                elif status == 'REJECTED':
+                    print(f"❌ Orden rechazada")
+                    return
+                
+                time.sleep(30)
+                elapsed = int(time.time() - start_time)
+                remaining = timeout_seconds - elapsed
+                print(f"⏳ Esperando... {elapsed}s / {timeout_seconds}s ({remaining}s restantes)")
+            
+            # Si no se llenó → cancelar
+            if not filled:
+                print(f"\n⏰ Timeout alcanzado ({LIMIT_TIMEOUT_MINUTES} min)")
+                print(f"🗑️ Cancelando orden LIMIT no ejecutada")
+                cancel_order(used_symbol, order_id)
+                print(f"❌ Señal no operada (precio no alcanzado)")
+                return
+            
+            print(f"\n✅ Orden LIMIT llenada. Continuando con gestión...")
+            actual_symbol = used_symbol or symbol
+        
+        else:
+            # ═══════════════════════════════════════════════════════════════════
+            # LÓGICA MARKET (original)
+            # ═══════════════════════════════════════════════════════════════════
+            print("🚀 EJECUTANDO ORDEN MARKET...")
+            order_result, used_symbol = place_order(symbol, side, quantity)
+            
+            if not order_result:
+                print("❌ Orden NO ejecutada")
+                return
             
             actual_symbol = used_symbol or symbol
-            position_id, position_qty = get_position_id(actual_symbol)
-            if position_id:
-                print(f"✅ Position ID: {position_id} | Qty: {position_qty}")
-                sl_result = place_stop_loss(actual_symbol, position_id, risk_params['sl'])
-                
-                if sl_result:
-                    print(f"👁️ Iniciando monitoreo...")
-                    monitor_thread = threading.Thread(
-                        target=monitor_position,
-                        args=(actual_symbol, float(entry_price), action, risk_params['sl'], position_id, position_qty),
-                        daemon=True
-                    )
-                    monitor_thread.start()
-            else:
-                print(f"⚠️ No se obtuvo positionId")
+        
+        # ═══════════════════════════════════════════════════════════════════
+        # GESTIÓN POST-EJECUCIÓN (común para LIMIT y MARKET)
+        # ═══════════════════════════════════════════════════════════════════
+        print("⏳ Esperando 2s...")
+        time.sleep(2)
+        
+        position_id, position_qty = get_position_id(actual_symbol)
+        if position_id:
+            print(f"✅ Position ID: {position_id} | Qty: {position_qty}")
+            sl_result = place_stop_loss(actual_symbol, position_id, risk_params['sl'])
+            
+            if sl_result:
+                print(f"👁️ Iniciando monitoreo...")
+                monitor_thread = threading.Thread(
+                    target=monitor_position,
+                    args=(actual_symbol, float(entry_price), action, risk_params['sl'], position_id, position_qty),
+                    daemon=True
+                )
+                monitor_thread.start()
         else:
-            print("❌ Orden NO ejecutada")
+            print(f"⚠️ No se obtuvo positionId")
         
         print(f"{'='*60}\n")
         
@@ -721,8 +786,6 @@ def execute_order(action, raw_symbol, entry_price, swing_price=None):
         print(f"❌ Error: {e}")
         import traceback
         traceback.print_exc()
-
-import time
 
 # ════════════════════════════════════════════════════════════════════════════
 # CONFIGURACIÓN DE ESTRATEGIA DE ÓRDENES
