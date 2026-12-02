@@ -16,7 +16,7 @@ BITUNIX_API_KEY = os.environ.get('BITUNIX_API_KEY', '')
 BITUNIX_SECRET_KEY = os.environ.get('BITUNIX_SECRET_KEY', '')
 
 POSITION_SIZE_PERCENT = 1.0
-LEVERAGE = 5
+LEVERAGE = 20
 
 BITUNIX_BASE_URL = 'https://fapi.bitunix.com'
 
