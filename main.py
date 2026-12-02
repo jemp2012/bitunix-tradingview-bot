@@ -144,11 +144,8 @@ def set_leverage(symbol, leverage):
 
 def place_order(symbol, side, qty, price=None, time_in_force='GTC'):
     """
-    Coloca una orden en Bitunix.
-    - Si price=None  -> MARKET (comportamiento original)
-    - Si price dado  -> LIMIT al precio exacto de la señal
-    - time_in_force: 'GTC' (queda abierta hasta llenarse o cancelarse)
-                     'IOC' (solo ejecuta lo que pueda ya, cancela el resto)
+    Coloca orden LIMIT (si price dado) o MARKET (si price=None).
+    time_in_force: 'GTC' = queda abierta hasta llenarse o cancelarse
     """
     order_type = 'MARKET' if price is None else 'LIMIT'
     print(f"📤 Colocando orden {order_type} {side} de {qty} {symbol}" + 
@@ -174,7 +171,6 @@ def place_order(symbol, side, qty, price=None, time_in_force='GTC'):
         str(int(qty) + 10),
     ]
     
-    # Redondear el precio de LIMIT a la precisión del símbolo
     if price is not None:
         precision = get_price_precision(price)
         price = round(price, precision)
@@ -192,7 +188,6 @@ def place_order(symbol, side, qty, price=None, time_in_force='GTC'):
                 'orderType': order_type
             }
             
-            # Solo LIMIT necesita precio y vigencia
             if order_type == 'LIMIT':
                 data['price'] = str(price)
                 data['timeInForce'] = time_in_force
