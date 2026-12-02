@@ -795,9 +795,8 @@ LIMIT_TIMEOUT_MINUTES = 15       # Minutos de espera antes de cancelar
 
 def process_order(action, symbol, price, swing_price=None):
     """
-    Procesa una señal SFP con estrategia LIMIT + timeout.
-    - Si USE_LIMIT_ORDERS=True: coloca LIMIT, espera timeout, si se llena ejecuta
-    - Si USE_LIMIT_ORDERS=False: ejecuta MARKET directamente (comportamiento original)
+    Procesa una señal SFP y la pasa a execute_order.
+    Determina si usar LIMIT o MARKET según la configuración global.
     """
     print(f"\n🔔 Process: {action} {symbol} {price} (swing: {swing_price})")
     
@@ -810,73 +809,20 @@ def process_order(action, symbol, price, swing_price=None):
         try:
             swing_price = float(swing_price)
         except (ValueError, TypeError):
-            print(f"⚠️ swing_price inválido: {swing_price}, usando método offset")
+            print(f"⚠️ swing_price inválido: {swing_price}, se ignorará el SL inicial")
             swing_price = None
     
-    price = float(price)
+    # Determinar el tipo de orden según la configuración global
+    order_type = 'LIMIT' if USE_LIMIT_ORDERS else 'MARKET'
     
-    if USE_LIMIT_ORDERS:
-        print(f"\n{'='*60}")
-        print(f"🎯 Modo LIMIT activado")
-        print(f"   Esperando {LIMIT_TIMEOUT_MINUTES} minutos para llenado...")
-        print(f"{'='*60}")
-        
-        # 1. Colocar orden LIMIT
-        # Calcular qty (ajusta según tu lógica actual en execute_order)
-        # Por ahora usamos un placeholder - NECESITO VER execute_order
-        qty = calculate_qty(symbol, price)  # ← Esta función debe existir en tu código
-        
-        order_data, sym_used = place_order(symbol, action.lower(), qty, price=price)
-        
-        if not order_data:
-            print(f"❌ No se pudo colocar la orden LIMIT")
-            return
-        
-        order_id = order_data.get('orderId') or order_data.get('id')
-        print(f"📋 Order ID: {order_id}")
-        
-        # 2. Esperar a que se llene (con timeout)
-        timeout_seconds = LIMIT_TIMEOUT_MINUTES * 60
-        start_time = time.time()
-        filled = False
-        filled_qty = 0
-        
-        while (time.time() - start_time) < timeout_seconds:
-            status, filled_qty = get_order_status(sym_used, order_id)
-            
-            if status in ['FILLED', 'PARTIALLY_FILLED'] and filled_qty > 0:
-                print(f"✅ ¡Orden LIMIT llenada! Qty: {filled_qty}")
-                filled = True
-                break
-            elif status == 'CANCELED':
-                print(f"⚠️ Orden cancelada por el exchange")
-                return
-            elif status == 'REJECTED':
-                print(f"❌ Orden rechazada")
-                return
-            
-            # Esperar 30 segundos entre checks
-            time.sleep(30)
-            elapsed = int(time.time() - start_time)
-            remaining = timeout_seconds - elapsed
-            print(f"⏳ Esperando... {elapsed}s / {timeout_seconds}s ({remaining}s restantes)")
-        
-        # 3. Si no se llenó en el timeout → cancelar
-        if not filled:
-            print(f"\n⏰ Timeout alcanzado ({LIMIT_TIMEOUT_MINUTES} min)")
-            print(f"🗑️ Cancelando orden LIMIT no ejecutada")
-            cancel_order(sym_used, order_id)
-            print(f"❌ Señal no operada (precio no alcanzado)")
-            return
-        
-        # 4. Orden llenada → ejecutar lógica de SL/TPs
-        print(f"\n✅ Orden llenada. Ejecutando gestión de posición...")
-        execute_order(action, symbol, price, swing_price)
+    print(f"📋 Modo de orden seleccionado: {order_type}")
     
-    else:
-        # Modo MARKET (comportamiento original)
-        print(f"\n🚀 Modo MARKET - Ejecución inmediata")
-        execute_order(action, symbol, price, swing_price)
+    # Ejecutar en un hilo separado para no bloquear la respuesta del webhook
+    threading.Thread(
+        target=execute_order, 
+        args=(action, symbol, float(price), swing_price, order_type),
+        daemon=True
+    ).start()
 
 # ════════════════════════════════════════════════════════════════════════════
 # WEBHOOKS
