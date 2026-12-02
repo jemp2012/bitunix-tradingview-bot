@@ -209,6 +209,35 @@ def place_order(symbol, side, qty, price=None, time_in_force='GTC'):
     print(f"\n❌ Ninguna combinación funcionó")
     return None, None
 
+def get_order_status(symbol, order_id):
+    """Consulta el estado de una orden LIMIT pendiente."""
+    result = bitunix_request('GET', '/api/v1/futures/trade/order', 
+                            params={'symbol': symbol, 'orderId': str(order_id)}, 
+                            auth=True)
+    
+    if result and result.get('code') == 0:
+        data = result.get('data', {})
+        status = data.get('status', '')
+        filled_qty = float(data.get('filledQty', 0) or 0)
+        print(f"🔍 Orden {order_id}: status={status}, filled={filled_qty}")
+        return status, filled_qty
+    
+    return None, 0
+
+def cancel_order(symbol, order_id):
+    """Cancela una orden LIMIT pendiente."""
+    print(f"🗑️ Cancelando orden {order_id} en {symbol}...")
+    result = bitunix_request('POST', '/api/v1/futures/trade/cancel_order', 
+                            data={'symbol': symbol, 'orderId': str(order_id)}, 
+                            auth=True)
+    
+    if result and result.get('code') == 0:
+        print(f"✅ Orden {order_id} cancelada")
+        return True
+    else:
+        print(f"⚠️ Error cancelando: {result}")
+        return False
+        
 def close_partial_position(symbol, side, qty):
     print(f"📤 Cerrando posición parcial: {qty} {symbol} ({side})...")
     
