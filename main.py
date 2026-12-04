@@ -714,9 +714,10 @@ def execute_order(action, raw_symbol, entry_price, swing_price=None, order_type=
             start_time = time.time()
             filled = False
             filled_qty = 0
+            actual_symbol = used_symbol or symbol
             
             while (time.time() - start_time) < timeout_seconds:
-                status, filled_qty = get_order_status(used_symbol, order_id)
+                status, filled_qty = get_order_status(actual_symbol, order_id)
                 
                 if status in ['FILLED', 'PARTIALLY_FILLED'] and filled_qty > 0:
                     print(f"✅ ¡Orden LIMIT llenada! Qty: {filled_qty}")
@@ -734,21 +735,33 @@ def execute_order(action, raw_symbol, entry_price, swing_price=None, order_type=
                 remaining = timeout_seconds - elapsed
                 print(f"⏳ Esperando... {elapsed}s / {timeout_seconds}s ({remaining}s restantes)")
             
-            # Si no se llenó → cancelar
+            # ═══════════════════════════════════════════════════════════════
+            # FIX: Si timeout, verificar si la orden se llenó de todas formas
+            # ═══════════════════════════════════════════════════════════════
             if not filled:
                 print(f"\n⏰ Timeout alcanzado ({LIMIT_TIMEOUT_MINUTES} min)")
-                print(f"🗑️ Cancelando orden LIMIT no ejecutada")
-                cancel_order(used_symbol, order_id)
-                print(f"❌ Señal no operada (precio no alcanzado)")
-                return
+                print(f"🔍 Verificando si la orden se llenó antes del timeout...")
+                
+                # Consultar posición actual
+                pos_id, pos_qty = get_position_id(actual_symbol)
+                
+                if pos_id is not None and pos_qty > 0:
+                    print(f"✅ ¡La orden SÍ se llenó! Position ID: {pos_id}, Qty: {pos_qty}")
+                    filled = True  # Forzar filled=True para continuar
+                    order_id = None  # No hay order_id pendiente que cancelar
+                else:
+                    # Realmente no se llenó, cancelar
+                    print(f"🗑️ Cancelando orden LIMIT no ejecutada...")
+                    cancel_order(actual_symbol, order_id)
+                    print(f"❌ Señal no operada (precio no alcanzado)")
+                    return
             
-            print(f"\n✅ Orden LIMIT llenada. Continuando con gestión...")
-            actual_symbol = used_symbol or symbol
+            print(f"\n✅ Orden LIMIT procesada. Continuando con gestión...")
         
         else:
-            # ═══════════════════════════════════════════════════════════════════
+            # ═══════════════════════════════════════════════════════════════
             # LÓGICA MARKET (original)
-            # ═══════════════════════════════════════════════════════════════════
+            # ═══════════════════════════════════════════════════════════════
             print("🚀 EJECUTANDO ORDEN MARKET...")
             order_result, used_symbol = place_order(symbol, side, quantity)
             
@@ -761,29 +774,41 @@ def execute_order(action, raw_symbol, entry_price, swing_price=None, order_type=
         # ═══════════════════════════════════════════════════════════════════
         # GESTIÓN POST-EJECUCIÓN (común para LIMIT y MARKET)
         # ═══════════════════════════════════════════════════════════════════
-        print("⏳ Esperando 2s...")
+        print("⏳ Esperando 2s para que Bitunix registre la posición...")
         time.sleep(2)
         
         position_id, position_qty = get_position_id(actual_symbol)
         if position_id:
             print(f"✅ Position ID: {position_id} | Qty: {position_qty}")
-            sl_result = place_stop_loss(actual_symbol, position_id, risk_params['sl'])
             
-            if sl_result:
-                print(f"👁️ Iniciando monitoreo...")
-                monitor_thread = threading.Thread(
-                    target=monitor_position,
-                    args=(actual_symbol, float(entry_price), action, risk_params['sl'], position_id, position_qty),
-                    daemon=True
-                )
-                monitor_thread.start()
+            # Colocar Stop Loss
+            sl_price = risk_params.get('sl')
+            if sl_price:
+                print(f"🛡️ Colocando SL en {sl_price}...")
+                sl_result = place_stop_loss(actual_symbol, position_id, sl_price)
+                
+                if sl_result:
+                    print(f"✅ SL colocado correctamente")
+                else:
+                    print(f"⚠️ No se pudo colocar el SL automáticamente")
+            else:
+                print(f"⚠️ No hay precio de SL disponible")
+            
+            # Iniciar monitoreo de posición (TPs, BE, etc.)
+            print(f"👁️ Iniciando monitoreo de posición...")
+            monitor_thread = threading.Thread(
+                target=monitor_position,
+                args=(actual_symbol, float(entry_price), action, risk_params['sl'], position_id, position_qty),
+                daemon=True
+            )
+            monitor_thread.start()
         else:
-            print(f"⚠️ No se obtuvo positionId")
+            print(f"⚠️ No se obtuvo positionId después de la ejecución")
         
         print(f"{'='*60}\n")
         
     except Exception as e:
-        print(f"❌ Error: {e}")
+        print(f"❌ Error en execute_order: {e}")
         import traceback
         traceback.print_exc()
 
