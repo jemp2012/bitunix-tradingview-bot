@@ -387,44 +387,56 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
                 logger.error("❌ Orden NO ejecutada"); return
             actual_symbol = used_symbol or symbol
 
-        # ═══ FIX #4: ESPERAR REGISTRO DE POSICIÓN Y COLOCAR SL/TP INMEDIATAMENTE ═══
-        logger.info("⏳ Esperando 2s registro de posición...")
-        time.sleep(2)
+                # ═══ FIX #4: COLOCAR SL Y TP USANDO ENDPOINT NATIVO DE BITUNIX ═══
+        logger.info("⏳ Esperando 3s para que Bitunix registre la posición...")
+        time.sleep(3)  # ← Aumentado de 2s a 3s
+        
         position_id, position_qty = get_position_id(actual_symbol)
         if not position_id:
-            logger.warning("⚠️ Sin positionId tras ejecución"); return
+            logger.error("⚠️ Sin positionId tras ejecución. SL/TP NO colocados.")
+            # Intentar una vez más después de 5s
+            time.sleep(5)
+            position_id, position_qty = get_position_id(actual_symbol)
+            if not position_id:
+                logger.error("❌ No se pudo obtener positionId. Trade sin SL/TP.")
+                return
+        
         logger.info(f"✅ Position ID: {position_id} | Qty: {position_qty}")
-
-        # ═══ FIX #4: COLOCAR SL Y TP COMO ÓRDENES LIMIT INMEDIATAS ═══
-        if USE_IMMEDIATE_SLTP:
-            close_side = 'SELL' if action == 'LONG' else 'BUY'
-            
-            # Colocar SL como LIMIT reduceOnly
-            logger.info(f"🛡️ Colocando SL LIMIT @ {sl_final}...")
-            sl_order_id, _ = place_order(actual_symbol, close_side, position_qty, 
-                                         price=sl_final, reduce_only=True)
-            if sl_order_id:
-                logger.info(f"✅ SL LIMIT colocado: {sl_order_id}")
-            else:
-                logger.error(f"❌ No se pudo colocar SL")
-            
-            # Colocar TP como LIMIT reduceOnly
-            logger.info(f"🎯 Colocando TP LIMIT @ {tp_final}...")
-            tp_order_id, _ = place_order(actual_symbol, close_side, position_qty, 
-                                         price=tp_final, reduce_only=True)
-            if tp_order_id:
-                logger.info(f"✅ TP LIMIT colocado: {tp_order_id}")
-            else:
-                logger.error(f"❌ No se pudo colocar TP")
+        
+        # ═══ COLOCAR SL USANDO ENDPOINT NATIVO ═══
+        logger.info(f"🛡️ Colocando SL nativo @ {sl_final}...")
+        sl_data = {
+            'symbol': actual_symbol,
+            'positionId': str(position_id),
+            'slPrice': str(round(sl_final, get_price_precision(sl_final)))
+        }
+        sl_result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', 
+                                    data=sl_data, auth=True)
+        
+        if sl_result and sl_result.get('code') == 0:
+            sl_order_id = sl_result.get('data', {}).get('orderId')
+            logger.info(f"✅ SL nativo colocado: {sl_order_id} @ {sl_final}")
         else:
-            logger.info("⚠️ USE_IMMEDIATE_SLTP=false, no se colocan SL/TP automáticos")
-
+            logger.error(f"❌ No se pudo colocar SL: {sl_result}")
+        
+        # ═══ COLOCAR TP USANDO ENDPOINT NATIVO ═══
+        logger.info(f"🎯 Colocando TP nativo @ {tp_final}...")
+        tp_data = {
+            'symbol': actual_symbol,
+            'positionId': str(position_id),
+            'tpPrice': str(round(tp_final, get_price_precision(tp_final)))
+        }
+        tp_result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', 
+                                    data=tp_data, auth=True)
+        
+        if tp_result and tp_result.get('code') == 0:
+            tp_order_id = tp_result.get('data', {}).get('orderId')
+            logger.info(f"✅ TP nativo colocado: {tp_order_id} @ {tp_final}")
+        else:
+            logger.error(f"❌ No se pudo colocar TP: {tp_result}")
+        
         logger.info(f"{'='*60}\n")
         logger.info(f"✅ Trade completo: {action} {symbol} | Entry: {entry_price} | SL: {sl_final} | TP: {tp_final}")
-        
-    except Exception as e:
-        logger.error(f"❌ Error execute_order: {e}")
-        import traceback; traceback.print_exc()
 
 def process_order(action, symbol, price, sl_raw=None, tp_raw=None,
                   high_price=None, low_price=None):
