@@ -42,8 +42,7 @@ LIMIT_TIMEOUT_MINUTES = int(os.environ.get('LIMIT_TIMEOUT_MINUTES', '15'))
 SFP_ALERT_MODE = os.environ.get('SFP_ALERT_MODE', 'CONFIRMATION')
 
 # ════════════════════════════════════════════════════════════════════════════
-# LISTA DE BIG CAPS (SL/TP 1% / 1.1%) — EDITABLE
-# El resto usa SL/TP 2% / 2.2% (solo como FALLBACK si el webhook no trae SL/TP)
+# LISTA DE BIG CAPS (editable)
 # ════════════════════════════════════════════════════════════════════════════
 BIG_CAP_LIST = [
     'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'ADA', 'DOGE', 'AVAX',
@@ -52,26 +51,25 @@ BIG_CAP_LIST = [
     'TAO', 'ENS', 'WLD', 'THETA', 'RAY', 'LDO', 'TIA'
 ]
 
-# Fallback porcentual (solo si el webhook NO envía SL/TP válidos)
+# ════════════════════════════════════════════════════════════════════════════
+# PARÁMETROS DE RIESGO DINÁMICO
+# ════════════════════════════════════════════════════════════════════════════
 RISK_CONFIG = {
-    'big_cap': {'sl_pct': 0.010, 'tp_pct': 0.011},   # 1% / 1.1%
-    'default': {'sl_pct': 0.020, 'tp_pct': 0.022},   # 2% / 2.2%
+    'big_cap': {
+        'sl_pct': 0.010,    # 1% SL
+        'tp_pct': 0.011,    # 1.1% TP (ratio 1.1:1)
+    },
+    'default': {
+        'sl_pct': 0.020,    # 2% SL
+        'tp_pct': 0.022,    # 2.2% TP (ratio 1.1:1)
+    }
 }
 
-# Filtro de mecha en Python (red de seguridad; el Pine ya lo aplica)
+# ════════════════════════════════════════════════════════════════════════════
+# CONFIGURACIÓN DE ÓRDENES LIMIT
+# ════════════════════════════════════════════════════════════════════════════
+USE_IMMEDIATE_SLTP = os.environ.get('USE_IMMEDIATE_SLTP', 'true').lower() == 'true'  # ← FIX #4
 MAX_WICK_PCT = float(os.environ.get('MAX_WICK_PCT', '1.0'))
-
-# ════════════════════════════════════════════════════════════════════════════
-# GESTIÓN DE TRADES (umbrales derivados del recorrido SL→TP del webhook)
-# ════════════════════════════════════════════════════════════════════════════
-TRADE_MANAGEMENT = {
-    'be_fraction': 0.6,          # BE cuando avanza 60% del riesgo
-    'tp1_fraction': 0.5,         # TP1 parcial al 50% del reward
-    'tp1_close_pct': 50.0,       # cierra 50% de la posición en TP1
-    'fee_buffer_pct': 0.15,      # margen de fees para BE
-    'trailing_distance_pct': 0.6, # trailing tras TP1
-    'check_interval': 10,
-}
 
 # ════════════════════════════════════════════════════════════════════════════
 # AUTENTICACIÓN BITUNIX
@@ -141,13 +139,6 @@ def get_balance():
             return float(data.get('available', 0))
     return 0
 
-def get_klines(symbol, interval='15m', limit=20):
-    result = bitunix_request('GET', '/api/v1/futures/market/kline', params={
-        'symbol': symbol, 'interval': interval, 'limit': limit})
-    if result and result.get('code') == 0:
-        return result.get('data', [])
-    return []
-
 def set_leverage(symbol, leverage):
     result = bitunix_request('POST', '/api/v1/futures/account/change_leverage', data={
         'symbol': symbol, 'leverage': leverage, 'marginCoin': 'USDT'}, auth=True)
@@ -156,17 +147,23 @@ def set_leverage(symbol, leverage):
 def get_price_precision(price):
     if price >= 1000: return 2
     elif price >= 100: return 2
-    elif price >= 10: return 2
-    elif price >= 1: return 3
-    elif price >= 0.1: return 4
-    elif price >= 0.01: return 5
-    elif price >= 0.001: return 6
-    else: return 7
+    elif price >= 10: return 3
+    elif price >= 1: return 4
+    elif price >= 0.1: return 5
+    elif price >= 0.01: return 6
+    elif price >= 0.001: return 7
+    else: return 8
 
-def place_order(symbol, side, qty, price=None, time_in_force='GTC'):
+def place_order(symbol, side, qty, price=None, time_in_force='GTC', reduce_only=False):
+    """
+    Coloca orden LIMIT (si price dado) o MARKET (si price=None).
+    reduce_only: True para SL/TP (cierra posición existente)
+    """
     order_type = 'MARKET' if price is None else 'LIMIT'
     logger.info(f"📤 Orden {order_type} {side} {qty} {symbol}" +
-                (f" @ {price}" if price else " (mercado)"))
+                (f" @ {price}" if price else " (mercado)") +
+                (" [REDUCE_ONLY]" if reduce_only else ""))
+    
     symbol_variations = [symbol, symbol.replace('USDT', '-USDT'), symbol.replace('USDT', '_USDT')]
     qty_variations = [str(qty), f"{qty:.2f}", f"{qty:.3f}", f"{qty:.4f}",
                       str(round(qty, 2)), str(int(qty)), str(int(qty) + 1),
@@ -178,10 +175,12 @@ def place_order(symbol, side, qty, price=None, time_in_force='GTC'):
             if float(qty_str) <= 0:
                 continue
             data = {'symbol': sym, 'qty': qty_str, 'side': side,
-                    'tradeSide': 'OPEN', 'orderType': order_type}
+                    'tradeSide': 'CLOSE' if reduce_only else 'OPEN', 'orderType': order_type}
             if order_type == 'LIMIT':
                 data['price'] = str(price)
                 data['timeInForce'] = time_in_force
+            if reduce_only:
+                data['reduceOnly'] = True
             result = bitunix_request('POST', '/api/v1/futures/trade/place_order',
                                      data=data, auth=True, max_retries=1)
             if result and result.get('code') == 0:
@@ -214,33 +213,6 @@ def cancel_order(symbol, order_id):
     logger.warning(f"⚠️ Error cancelando: {result}")
     return False
 
-def close_partial_position(symbol, side, qty):
-    logger.info(f"📤 Cierre parcial: {qty} {symbol} ({side})")
-    current_pos_id, current_qty = get_position_id(symbol)
-    if current_pos_id is None or current_qty <= 0:
-        logger.info("⚠️ No hay posición activa para cerrar")
-        return None
-    if current_qty < qty:
-        qty = current_qty
-    qty_variations = [str(qty), f"{qty:.2f}", f"{qty:.3f}",
-                      str(int(qty)) if qty >= 1 else str(qty)]
-    for qty_str in qty_variations:
-        if float(qty_str) <= 0:
-            continue
-        data = {'symbol': symbol, 'qty': qty_str, 'side': side, 'tradeSide': 'CLOSE',
-                'orderType': 'MARKET', 'positionId': str(current_pos_id), 'reduceOnly': True}
-        result = bitunix_request('POST', '/api/v1/futures/trade/place_order',
-                                 data=data, auth=True, max_retries=1)
-        if result and result.get('code') == 0:
-            logger.info(f"✅ Cierre parcial ejecutado: {qty_str}")
-            return result.get('data')
-        error_msg = result.get('msg', 'Unknown') if result else 'Sin respuesta'
-        logger.info(f"   ❌ {error_msg}")
-        if 'not allowed to trade' in error_msg:
-            break
-    logger.info("❌ Ninguna combinación de cierre funcionó")
-    return None
-
 def get_position_id(symbol):
     symbol_variations = [symbol, symbol.replace('USDT', '-USDT'), symbol.replace('USDT', '_USDT')]
     result = bitunix_request('GET', '/api/v1/futures/position/get_pending_positions', auth=True)
@@ -260,64 +232,6 @@ def get_position_id(symbol):
                 return position_id, position_qty
     logger.info(f"⚠️ Sin posición activa para {symbol}")
     return None, 0
-
-def get_pending_tpsl_orders(symbol, position_id):
-    result = bitunix_request('GET', '/api/v1/futures/tpsl/get_pending_orders',
-                             params={'symbol': symbol}, auth=True)
-    if result and result.get('code') == 0:
-        data = result.get('data', [])
-        if isinstance(data, list):
-            for order in data:
-                if str(order.get('positionId')) == str(position_id):
-                    return order
-    return None
-
-def cancel_tpsl_order(symbol, order_id):
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/cancel_order',
-                             data={'symbol': symbol, 'orderId': str(order_id)}, auth=True)
-    return result and result.get('code') == 0
-
-def place_stop_loss(symbol, position_id, sl_price):
-    logger.info(f"🛡️ SL en {sl_price} para {symbol}")
-    sl_price_rounded = round(sl_price, get_price_precision(sl_price))
-    existing = get_pending_tpsl_orders(symbol, position_id)
-    if existing:
-        order_id = existing.get('orderId')
-        if order_id:
-            cancel_tpsl_order(symbol, order_id)
-            time.sleep(1)
-    data = {'symbol': symbol, 'positionId': str(position_id), 'slPrice': str(sl_price_rounded)}
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
-                             data=data, auth=True)
-    if result and result.get('code') == 0:
-        logger.info(f"✅ SL colocado: {sl_price_rounded}")
-        return result.get('data')
-    logger.warning(f"⚠️ Error colocando SL: {result}")
-    return None
-
-def get_current_price(symbol):
-    endpoints = [
-        ('/api/v1/futures/market/kline', {'symbol': symbol, 'interval': '1m', 'limit': 1}),
-        ('/api/v1/futures/market/ticker', {'symbol': symbol}),
-    ]
-    for endpoint, params in endpoints:
-        try:
-            result = bitunix_request('GET', endpoint, params=params, auth=False, max_retries=1)
-            if result and result.get('code') == 0:
-                data = result.get('data', {})
-                price = None
-                if isinstance(data, list) and len(data) > 0:
-                    item = data[0]
-                    price = item.get('lastPrice') or item.get('price') or item.get('close')
-                    if price is None and isinstance(item, list) and len(item) >= 5:
-                        price = item[4]
-                elif isinstance(data, dict):
-                    price = data.get('lastPrice') or data.get('price') or data.get('close')
-                if price is not None:
-                    return float(price)
-        except Exception:
-            continue
-    return None
 
 # ════════════════════════════════════════════════════════════════════════════
 # RIESGO: BIG CAP + FALLBACK + VALIDACIÓN NaN
@@ -393,129 +307,8 @@ def calculate_quantity(balance, entry_price, percent, leverage):
     return round(buying_power / entry_price, 6)
 
 # ════════════════════════════════════════════════════════════════════════════
-# MONITOREO (BE + TP1 parcial + trailing), umbrales derivados del recorrido
+# TRADING — FIX #2 y #4: SL/TP INMEDIATOS COMO LIMIT
 # ════════════════════════════════════════════════════════════════════════════
-def monitor_position(symbol, entry_price, action, initial_sl, position_id,
-                     initial_qty, target_tp):
-    logger.info(f"\n👁️ Monitoreo: {symbol} {action}")
-    logger.info(f"   Entry={entry_price} SL={initial_sl} TP={target_tp} Qty={initial_qty}")
-
-    if initial_qty <= 0:
-        time.sleep(5)
-        _, initial_qty = get_position_id(symbol)
-        if initial_qty <= 0:
-            logger.info("❌ Qty inicial 0, deteniendo monitoreo")
-            return
-
-    # Umbrales derivados del recorrido (en % respecto al entry)
-    risk_pct = abs(entry_price - initial_sl) / entry_price * 100
-    reward_pct = abs(target_tp - entry_price) / entry_price * 100
-    be_trigger = risk_pct * TRADE_MANAGEMENT['be_fraction']
-    tp1_trigger = reward_pct * TRADE_MANAGEMENT['tp1_fraction']
-    tp2_trigger = reward_pct
-    fee_buffer = TRADE_MANAGEMENT['fee_buffer_pct'] / 100
-    be_price = entry_price * (1 + fee_buffer) if action == 'LONG' else entry_price * (1 - fee_buffer)
-
-    logger.info(f"   📍 BE@{be_trigger:.2f}% | TP1@{tp1_trigger:.2f}% | TP2@{tp2_trigger:.2f}%")
-
-    be_activated = tp1_activated = tp2_activated = trailing_activated = False
-    highest = lowest = entry_price
-    check_count = 0
-    consecutive_errors = 0
-    max_consecutive_errors = 3
-    zero_qty_count = 0
-    close_side = 'SELL' if action == 'LONG' else 'BUY'
-
-    while True:
-        try:
-            current_position_id, current_qty = get_position_id(symbol)
-            if current_position_id is None:
-                logger.info(f"✅ {symbol} cerrada (no encontrada). Fin monitoreo.")
-                break
-            if current_qty <= 0:
-                zero_qty_count += 1
-                if zero_qty_count >= 3:
-                    break
-                time.sleep(TRADE_MANAGEMENT['check_interval']); continue
-            zero_qty_count = 0
-
-            current_price = get_current_price(symbol)
-            if not current_price:
-                consecutive_errors += 1
-                if consecutive_errors >= max_consecutive_errors:
-                    break
-                time.sleep(TRADE_MANAGEMENT['check_interval']); continue
-            consecutive_errors = 0
-
-            if action == 'LONG':
-                pnl_pct = ((current_price - entry_price) / entry_price) * 100
-                if current_price > highest: highest = current_price
-            else:
-                pnl_pct = ((entry_price - current_price) / entry_price) * 100
-                if current_price < lowest: lowest = current_price
-
-            check_count += 1
-            if check_count % 3 == 0:
-                logger.info(f"📊 [{check_count}] {current_price} PnL:{pnl_pct:.2f}% Qty:{current_qty}")
-
-            # BE
-            if pnl_pct >= be_trigger and not be_activated:
-                logger.info(f"\n🛡️ BE ACTIVADO PnL:{pnl_pct:.2f}%")
-                if place_stop_loss(symbol, current_position_id, be_price):
-                    logger.info(f"   ✅ BE en {be_price}")
-                be_activated = True
-
-            # TP1 parcial (50% del recorrido)
-            if pnl_pct >= tp1_trigger and be_activated and not tp1_activated:
-                logger.info(f"\n🎯 TP1 ACTIVADO PnL:{pnl_pct:.2f}%")
-                qty_to_close = initial_qty * (TRADE_MANAGEMENT['tp1_close_pct'] / 100)
-                qty_to_close = round(qty_to_close, get_price_precision(current_price))
-                if close_partial_position(symbol, close_side, qty_to_close):
-                    logger.info(f"   ✅ TP1 ejecutado: {qty_to_close} {symbol}")
-                tp1_activated = True
-
-            # TP2 final (objetivo del webhook)
-            if pnl_pct >= tp2_trigger and tp1_activated and not tp2_activated:
-                logger.info(f"\n🎯 TP2 FINAL ACTIVADO PnL:{pnl_pct:.2f}%")
-                _, cur_qty = get_position_id(symbol)
-                if cur_qty > 0:
-                    qty_to_close = round(cur_qty, get_price_precision(current_price))
-                    close_partial_position(symbol, close_side, qty_to_close)
-                tp2_activated = True
-                trailing_activated = True
-
-            # Trailing tras TP1
-            if trailing_activated and not tp2_activated:
-                dist = TRADE_MANAGEMENT['trailing_distance_pct'] / 100
-                if action == 'LONG':
-                    new_sl = highest * (1 - dist)
-                    if new_sl > be_price:
-                        place_stop_loss(symbol, current_position_id, new_sl)
-                else:
-                    new_sl = lowest * (1 + dist)
-                    if new_sl < be_price:
-                        place_stop_loss(symbol, current_position_id, new_sl)
-
-            time.sleep(TRADE_MANAGEMENT['check_interval'])
-
-        except Exception as e:
-            logger.warning(f"⚠️ Error monitoreo: {e}")
-            consecutive_errors += 1
-            if consecutive_errors >= max_consecutive_errors:
-                break
-            time.sleep(TRADE_MANAGEMENT['check_interval'])
-
-    logger.info(f"🏁 Monitoreo finalizado {symbol}")
-
-# ════════════════════════════════════════════════════════════════════════════
-# TRADING
-# ════════════════════════════════════════════════════════════════════════════
-def convert_symbol(symbol):
-    if '.P' in symbol:
-        symbol = symbol.replace('.P', '')
-    symbol_map = {'ZAMAUSDT': 'ZAMALUSDT'}
-    return symbol_map.get(symbol, symbol)
-
 def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
                   high_price=None, low_price=None, order_type=None):
     try:
@@ -527,7 +320,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
         if order_type is None:
             order_type = 'LIMIT' if USE_LIMIT_ORDERS else 'MARKET'
 
-        symbol = convert_symbol(raw_symbol)
+        symbol = raw_symbol.replace('.P', '')
         entry_price = float(entry_price)
 
         # Filtro de mecha (red de seguridad)
@@ -556,6 +349,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
         logger.info(f"💰 Cantidad: {quantity}")
         side = 'BUY' if action == 'LONG' else 'SELL'
 
+        # ═══ COLOCAR ORDEN DE ENTRADA ═══
         if order_type == 'LIMIT':
             logger.info(f"⏳ LIMIT @ {entry_price} (timeout {LIMIT_TIMEOUT_MINUTES} min)")
             order_result, used_symbol = place_order(symbol, side, quantity, price=entry_price)
@@ -593,6 +387,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
                 logger.error("❌ Orden NO ejecutada"); return
             actual_symbol = used_symbol or symbol
 
+        # ═══ FIX #4: ESPERAR REGISTRO DE POSICIÓN Y COLOCAR SL/TP INMEDIATAMENTE ═══
         logger.info("⏳ Esperando 2s registro de posición...")
         time.sleep(2)
         position_id, position_qty = get_position_id(actual_symbol)
@@ -600,19 +395,33 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
             logger.warning("⚠️ Sin positionId tras ejecución"); return
         logger.info(f"✅ Position ID: {position_id} | Qty: {position_qty}")
 
-        # SL de protección dura (exchange)
-        place_stop_loss(actual_symbol, position_id, sl_final)
-
-        # Monitor (BE + TP1 parcial + trailing; TP2 = objetivo del webhook)
-        logger.info("👁️ Iniciando monitoreo...")
-        threading.Thread(
-            target=monitor_position,
-            args=(actual_symbol, entry_price, action, sl_final,
-                  position_id, position_qty, tp_final),
-            daemon=True
-        ).start()
+        # ═══ FIX #4: COLOCAR SL Y TP COMO ÓRDENES LIMIT INMEDIATAS ═══
+        if USE_IMMEDIATE_SLTP:
+            close_side = 'SELL' if action == 'LONG' else 'BUY'
+            
+            # Colocar SL como LIMIT reduceOnly
+            logger.info(f"🛡️ Colocando SL LIMIT @ {sl_final}...")
+            sl_order_id, _ = place_order(actual_symbol, close_side, position_qty, 
+                                         price=sl_final, reduce_only=True)
+            if sl_order_id:
+                logger.info(f"✅ SL LIMIT colocado: {sl_order_id}")
+            else:
+                logger.error(f"❌ No se pudo colocar SL")
+            
+            # Colocar TP como LIMIT reduceOnly
+            logger.info(f"🎯 Colocando TP LIMIT @ {tp_final}...")
+            tp_order_id, _ = place_order(actual_symbol, close_side, position_qty, 
+                                         price=tp_final, reduce_only=True)
+            if tp_order_id:
+                logger.info(f"✅ TP LIMIT colocado: {tp_order_id}")
+            else:
+                logger.error(f"❌ No se pudo colocar TP")
+        else:
+            logger.info("⚠️ USE_IMMEDIATE_SLTP=false, no se colocan SL/TP automáticos")
 
         logger.info(f"{'='*60}\n")
+        logger.info(f"✅ Trade completo: {action} {symbol} | Entry: {entry_price} | SL: {sl_final} | TP: {tp_final}")
+        
     except Exception as e:
         logger.error(f"❌ Error execute_order: {e}")
         import traceback; traceback.print_exc()
@@ -633,7 +442,7 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None,
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'Bot running!'
+    return 'SFP Bot v2.1 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -689,5 +498,5 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    logger.info(f"🚀 SFP Bot v2.0 iniciando en puerto {port}")
+    logger.info(f"🚀 SFP Bot v2.1 iniciando en puerto {port}")
     app.run(host='0.0.0.0', port=port, debug=False)
