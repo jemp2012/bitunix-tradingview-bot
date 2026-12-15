@@ -8,6 +8,7 @@ import secrets
 import json
 import logging
 import sys
+import math
 
 # ════════════════════════════════════════════════════════════════════════════
 # LOGS
@@ -169,33 +170,85 @@ def get_price_precision(price):
     else: return 8
 
 def place_order(symbol, side, qty, price=None, time_in_force='GTC', reduce_only=False):
+    """Coloca orden con redondeo estricto a step_size y price_step de Bitunix."""
     order_type = 'MARKET' if price is None else 'LIMIT'
+    
+    # Obtener filtros del símbolo
     filters = get_symbol_filters(symbol)
-    qty = round_to_step(qty, filters['step_size'])
-    if qty < filters['min_qty']:
-        qty = filters['min_qty']
+    step_size = filters['step_size']
+    min_qty = filters['min_qty']
+    price_step = filters.get('price_step', 0.001)
+    
+    # ═══ REDONDEO ESTRICTO DE CANTIDAD ═══
+    # Redondear al step_size exacto
+    qty = math.floor(qty / step_size) * step_size
+    qty = round(qty, 10)  # Evitar problemas de punto flotante
+    
+    # Validar cantidad mínima
+    if qty < min_qty:
+        logger.warning(f"⚠️ Qty {qty} < min {min_qty} para {symbol}. Ajustando a min_qty.")
+        qty = min_qty
+    
     if qty <= 0:
         logger.error(f"❌ Cantidad inválida: {qty}")
         return None, None
+    
+    # Formatear cantidad (eliminar ceros innecesarios pero mantener decimales válidos)
     qty_str = f"{qty:.10f}".rstrip('0').rstrip('.')
+    
+    # ═══ REDONDEO ESTRICTO DE PRECIO ═══
+    if price is not None:
+        # Redondear al price_step exacto
+        price = math.floor(price / price_step) * price_step
+        price = round(price, 10)
+        
+        if price <= 0:
+            logger.error(f"❌ Precio inválido: {price}")
+            return None, None
+        
+        # Formatear precio
+        price_str = f"{price:.10f}".rstrip('0').rstrip('.')
+    else:
+        price_str = None
+    
     logger.info(f"📤 Orden {order_type} {side} {qty_str} {symbol}" +
-                (f" @ {price}" if price else " (MARKET)"))
-    data = {
-        'symbol': symbol, 'qty': qty_str, 'side': side,
-        'tradeSide': 'CLOSE' if reduce_only else 'OPEN', 'orderType': order_type
-    }
-    if order_type == 'LIMIT':
-        data['price'] = str(round(price, get_price_precision(price)))
-        data['timeInForce'] = time_in_force
-    if reduce_only:
-        data['reduceOnly'] = True
-    result = bitunix_request('POST', '/api/v1/futures/trade/place_order',
-                             data=data, auth=True, max_retries=1)
-    if result and result.get('code') == 0:
-        logger.info(f"✅ Orden {order_type} colocada: {qty_str} {symbol}" +
-                    (f" @ {price}" if price else ""))
-        return result.get('data'), symbol
-    logger.error(f"❌ Error: {result.get('msg') if result else 'Sin respuesta'}")
+                (f" @ {price_str}" if price_str else " (MARKET)"))
+    
+    # Intentar con variaciones del símbolo
+    symbol_variations = [
+        symbol,
+        symbol.replace('USDT', '-USDT'),
+        symbol.replace('USDT', '_USDT')
+    ]
+    
+    for sym in symbol_variations:
+        data = {
+            'symbol': sym,
+            'qty': qty_str,
+            'side': side,
+            'tradeSide': 'CLOSE' if reduce_only else 'OPEN',
+            'orderType': order_type
+        }
+        
+        if order_type == 'LIMIT':
+            data['price'] = price_str
+            data['timeInForce'] = time_in_force
+        
+        if reduce_only:
+            data['reduceOnly'] = True
+        
+        result = bitunix_request('POST', '/api/v1/futures/trade/place_order',
+                                 data=data, auth=True, max_retries=1)
+        
+        if result and result.get('code') == 0:
+            logger.info(f"✅ Orden {order_type} colocada: {qty_str} {sym}" +
+                        (f" @ {price_str}" if price_str else ""))
+            return result.get('data'), sym
+        else:
+            error_msg = result.get('msg', 'Unknown') if result else 'Sin respuesta'
+            logger.info(f"   ❌ {sym}: {error_msg}")
+    
+    logger.error(f"❌ Ninguna variación de símbolo funcionó para {symbol}")
     return None, None
 
 def cancel_order(symbol, order_id):
