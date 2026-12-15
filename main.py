@@ -522,12 +522,6 @@ def webhook():
         logger.error(f"❌ Error webhook: {e}")
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
-@app.route('/webhook', methods=['POST'])
-def webhook():
-    ...
-    except Exception as e:
-        logger.error(f"❌ Error webhook: {e}")
-        return jsonify({'status': 'error', 'message': str(e)}), 500
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
     logger.info(f"🚀 SFP Bot v2.4 iniciando en puerto {port}")
