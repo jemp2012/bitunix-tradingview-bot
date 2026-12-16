@@ -38,7 +38,7 @@ BITUNIX_BASE_URL = 'https://fapi.bitunix.com'
 POSITION_SIZE_PERCENT = float(os.environ.get('POSITION_SIZE_PERCENT', '1.0'))
 LEVERAGE = int(os.environ.get('LEVERAGE', '20'))
 
-ENTRY_ORDER_TYPE = os.environ.get('ENTRY_ORDER_TYPE', 'LIMIT')  # 'LIMIT' o 'MARKET'
+ENTRY_ORDER_TYPE = os.environ.get('ENTRY_ORDER_TYPE', 'LIMIT')
 LIMIT_TIMEOUT_MINUTES = int(os.environ.get('LIMIT_TIMEOUT_MINUTES', '15'))
 SFP_ALERT_MODE = os.environ.get('SFP_ALERT_MODE', 'CONFIRMATION')
 MAX_WICK_PCT = float(os.environ.get('MAX_WICK_PCT', '1.0'))
@@ -59,9 +59,20 @@ RISK_CONFIG = {
 }
 
 # ════════════════════════════════════════════════════════════════════════════
-# CACHÉ DE FILTROS DE SÍMBOLO (step size / min qty)
+# CACHÉ DE FILTROS (step_size / min_qty / price_step)
 # ════════════════════════════════════════════════════════════════════════════
 _symbol_filters_cache = {}
+
+def _fallback_price_step(price):
+    """Estima el tick por magnitud si Bitunix no devuelve priceScale."""
+    if price >= 1000: return 0.01
+    elif price >= 100: return 0.01
+    elif price >= 10: return 0.001
+    elif price >= 1: return 0.0001
+    elif price >= 0.1: return 0.00001
+    elif price >= 0.01: return 0.000001
+    elif price >= 0.001: return 0.0000001
+    else: return 0.00000001
 
 def get_symbol_filters(symbol):
     if symbol in _symbol_filters_cache:
@@ -76,15 +87,21 @@ def get_symbol_filters(symbol):
         if isinstance(data, dict):
             step_size = float(data.get('stepSize') or data.get('quantityStep') or 0.001) or 0.001
             min_qty = float(data.get('minQty') or data.get('minQuantity') or 0.001) or 0.001
-            price_step = float(data.get('priceStep') or data.get('tickSize') or 0.01) or 0.01
+            # ═══ FIX A: leer priceScale (entero de decimales) o tickSize ═══
+            price_scale = data.get('priceScale')
+            tick = data.get('tickSize') or data.get('priceStep')
+            if price_scale is not None:
+                try:
+                    price_step = 10 ** (-int(price_scale))
+                except (ValueError, TypeError):
+                    price_step = float(tick) if tick else 0.01
+            elif tick:
+                price_step = float(tick)
+            else:
+                price_step = 0.01
     _symbol_filters_cache[symbol] = {'step_size': step_size, 'min_qty': min_qty, 'price_step': price_step}
-    logger.info(f"📊 Filtros {symbol}: step={step_size}, min={min_qty}")
+    logger.info(f"📊 Filtros {symbol}: qtyStep={step_size}, minQty={min_qty}, priceTick={price_step}")
     return _symbol_filters_cache[symbol]
-
-def round_to_step(value, step):
-    if step <= 0:
-        return value
-    return round(round(value / step) * step, 10)
 
 # ════════════════════════════════════════════════════════════════════════════
 # AUTENTICACIÓN BITUNIX
@@ -170,62 +187,53 @@ def get_price_precision(price):
     else: return 8
 
 def place_order(symbol, side, qty, price=None, time_in_force='GTC', reduce_only=False):
-    """Coloca orden. Precio: mantener precisión del webhook. Cantidad: redondear al step_size."""
+    """Entrada. Precio redondeado al tick REAL (round, no floor)."""
     order_type = 'MARKET' if price is None else 'LIMIT'
-    
-    # ═══ FILTROS DEL SÍMBOLO (solo para CANTIDAD) ═══
     filters = get_symbol_filters(symbol)
     step_size = filters['step_size']
     min_qty = filters['min_qty']
-    
-    # ═══ REDONDEO DE CANTIDAD (esto sí es necesario) ═══
-    qty = round(qty / step_size) * step_size  # round, NO floor
+    price_step = filters['price_step']
+
+    # Cantidad al step (round)
+    qty = round(qty / step_size) * step_size
     qty = round(qty, 10)
-    
     if qty < min_qty:
-        logger.warning(f"⚠️ Qty {qty} < min {min_qty} para {symbol}. Ajustando.")
         qty = min_qty
-    
     if qty <= 0:
         logger.error(f"❌ Cantidad inválida: {qty}")
         return None, None
-    
     qty_str = f"{qty:.10f}".rstrip('0').rstrip('.')
-    
-    # ═══ PRECIO: MANTENER PRECISIÓN DEL WEBHOOK (NO truncar) ═══
+
+    # ═══ FIX A: precio al tick real (round) ═══
     if price is not None:
-        # Solo formatear, no redondear agresivamente
+        price = round(price / price_step) * price_step
+        price = round(price, 10)
+        if price <= 0:
+            logger.error(f"❌ Precio inválido: {price}")
+            return None, None
         price_str = f"{price:.10f}".rstrip('0').rstrip('.')
         logger.info(f"📤 Orden {order_type} {side} {qty_str} {symbol} @ {price_str}")
     else:
         price_str = None
         logger.info(f"📤 Orden MARKET {side} {qty_str} {symbol}")
-    
+
     data = {
-        'symbol': symbol,
-        'qty': qty_str,
-        'side': side,
-        'tradeSide': 'CLOSE' if reduce_only else 'OPEN',
-        'orderType': order_type
+        'symbol': symbol, 'qty': qty_str, 'side': side,
+        'tradeSide': 'CLOSE' if reduce_only else 'OPEN', 'orderType': order_type
     }
-    
     if order_type == 'LIMIT':
         data['price'] = price_str
         data['timeInForce'] = time_in_force
-    
     if reduce_only:
         data['reduceOnly'] = True
-    
+
     result = bitunix_request('POST', '/api/v1/futures/trade/place_order',
                              data=data, auth=True, max_retries=1)
-    
     if result and result.get('code') == 0:
         logger.info(f"✅ Orden {order_type} colocada: {qty_str} {symbol}" +
                     (f" @ {price_str}" if price_str else ""))
         return result.get('data'), symbol
-    
-    error_msg = result.get('msg', 'Unknown') if result else 'Sin respuesta'
-    logger.error(f"❌ {symbol}: {error_msg}")
+    logger.error(f"❌ {symbol}: {result.get('msg') if result else 'Sin respuesta'}")
     return None, None
 
 def cancel_order(symbol, order_id):
@@ -233,11 +241,9 @@ def cancel_order(symbol, order_id):
     result = bitunix_request('POST', '/api/v1/futures/trade/cancel_order',
                              data={'symbol': symbol, 'orderId': str(order_id)}, auth=True)
     if result and result.get('code') == 0:
-        logger.info(f"✅ Orden {order_id} cancelada")
-        return True
+        logger.info(f"✅ Orden {order_id} cancelada"); return True
     if result and result.get('code') == 404:
-        logger.info(f"ℹ️ Orden {order_id} ya no existe (llenada o auto-cancelada)")
-        return True
+        logger.info(f"ℹ️ Orden {order_id} ya no existe"); return True
     logger.warning(f"⚠️ Error cancelando: {result}")
     return False
 
@@ -259,25 +265,53 @@ def get_position_id(symbol):
                 return position_id, position_qty
     return None, 0
 
-def place_stop_loss_native(symbol, position_id, sl_price):
-    logger.info(f"🛡️ SL nativo @ {sl_price} para {symbol}")
-    data = {'symbol': symbol, 'positionId': str(position_id),
-            'slPrice': str(round(sl_price, get_price_precision(sl_price)))}
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', data=data, auth=True)
+def _extract_order_id(result):
+    """FIX C: parseo robusto del id + log cruda."""
+    raw = result.get('data') if result else None
+    if isinstance(raw, dict):
+        return (raw.get('orderId') or raw.get('id') or raw.get('entrustId')
+                or raw.get('slOrderId') or raw.get('tpOrderId'))
+    if isinstance(raw, (int, str)):
+        return raw
+    return None
+
+def place_stop_loss_native(symbol, position_id, sl_price, position_side):
+    """FIX B: payload COMPLETO con triggerType + orderType MARKET."""
+    logger.info(f"🛡️ SL nativo @ {sl_price} para {symbol} ({position_side})")
+    data = {
+        'symbol': symbol,
+        'positionId': str(position_id),
+        'slPrice': str(round(sl_price, get_price_precision(sl_price))),
+        'slOrderType': 'MARKET',          # ← se ejecuta a mercado al tocar
+        'slTriggerType': 'CONTRACT_PRICE',# ← dispara con último precio
+        'side': position_side             # 'LONG' / 'SHORT'
+    }
+    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
+                             data=data, auth=True)
+    logger.info(f"📦 Respuesta SL: {result}")
     if result and result.get('code') == 0:
-        oid = result.get('data', {}).get('orderId') if isinstance(result.get('data'), dict) else result.get('data')
+        oid = _extract_order_id(result)
         logger.info(f"✅ SL nativo colocado: {oid}")
         return oid
     logger.error(f"❌ Error SL nativo: {result}")
     return None
 
-def place_take_profit_native(symbol, position_id, tp_price):
-    logger.info(f"🎯 TP nativo @ {tp_price} para {symbol}")
-    data = {'symbol': symbol, 'positionId': str(position_id),
-            'tpPrice': str(round(tp_price, get_price_precision(tp_price)))}
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', data=data, auth=True)
+def place_take_profit_native(symbol, position_id, tp_price, position_side):
+    """FIX B: payload COMPLETO con triggerType + orderType MARKET."""
+    logger.info(f"🎯 TP nativo @ {tp_price} para {symbol} ({position_side})")
+    data = {
+        'symbol': symbol,
+        'positionId': str(position_id),
+        'tpPrice': str(round(tp_price, get_price_precision(tp_price))),
+        'tpOrderType': 'MARKET',
+        'tpTriggerType': 'CONTRACT_PRICE',
+        'side': position_side
+    }
+    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
+                             data=data, auth=True)
+    logger.info(f"📦 Respuesta TP: {result}")
     if result and result.get('code') == 0:
-        oid = result.get('data', {}).get('orderId') if isinstance(result.get('data'), dict) else result.get('data')
+        oid = _extract_order_id(result)
         logger.info(f"✅ TP nativo colocado: {oid}")
         return oid
     logger.error(f"❌ Error TP nativo: {result}")
@@ -339,7 +373,7 @@ def calculate_quantity(balance, entry_price, percent, leverage):
     return round((usdt_to_use * leverage) / entry_price, 6)
 
 # ════════════════════════════════════════════════════════════════════════════
-# TRADING — FIX #5: DETECTAR FILL POR POSICIÓN
+# TRADING
 # ════════════════════════════════════════════════════════════════════════════
 def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
                   high_price=None, low_price=None):
@@ -356,14 +390,12 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
 
         sl_final, tp_final = resolve_sl_tp(action, entry_price, symbol, sl_raw, tp_raw)
         if sl_final is None or tp_final is None:
-            logger.error("❌ SL/TP inválido. Orden abortada.")
-            return
+            logger.error("❌ SL/TP inválido. Orden abortada."); return
         logger.info(f"📊 SL final: {sl_final} | TP final: {tp_final}")
 
         existing_pos_id, existing_qty = get_position_id(symbol)
         if existing_pos_id is not None and existing_qty > 0:
-            logger.warning(f"⚠️ Ya existe posición para {symbol} ({existing_qty})")
-            return
+            logger.warning(f"⚠️ Ya existe posición para {symbol} ({existing_qty})"); return
 
         balance = get_balance()
         if balance <= 0:
@@ -373,6 +405,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
         quantity = calculate_quantity(balance, entry_price, POSITION_SIZE_PERCENT, LEVERAGE)
         logger.info(f"💰 Cantidad: {quantity}")
         side = 'BUY' if action == 'LONG' else 'SELL'
+        position_side = 'LONG' if action == 'LONG' else 'SHORT'
 
         position_id = None
         position_qty = 0
@@ -394,14 +427,12 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
             order_id = order_result.get('orderId') or order_result.get('id')
             logger.info(f"📋 Order ID: {order_id}")
             actual_symbol = used_symbol or symbol
-            # ═══ FIX #5: esperar fill consultando POSICIÓN (no get_order_status) ═══
             timeout_seconds = LIMIT_TIMEOUT_MINUTES * 60
             start_time = time.time()
             while (time.time() - start_time) < timeout_seconds:
                 position_id, position_qty = get_position_id(actual_symbol)
                 if position_id is not None and position_qty > 0:
-                    logger.info(f"✅ ¡Orden LIMIT LLENADA! (detectada por posición) "
-                                f"Position: {position_id}, Qty: {position_qty}")
+                    logger.info(f"✅ ¡Orden LIMIT LLENADA! Position: {position_id}, Qty: {position_qty}")
                     break
                 time.sleep(10)
                 logger.info(f"⏳ Esperando fill... {int(time.time()-start_time)}s")
@@ -413,18 +444,17 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
 
         if position_id is None:
             logger.error("❌ No se pudo obtener positionId. Trade sin SL/TP."); return
-
         logger.info(f"✅ Position ID: {position_id} | Qty: {position_qty}")
 
-        # ═══ SL Y TP NATIVOS ═══
-        sl_order_id = place_stop_loss_native(actual_symbol, position_id, sl_final)
+        # ═══ SL Y TP NATIVOS (payload completo) ═══
+        sl_order_id = place_stop_loss_native(actual_symbol, position_id, sl_final, position_side)
         if not sl_order_id:
             time.sleep(2)
-            sl_order_id = place_stop_loss_native(actual_symbol, position_id, sl_final)
-        tp_order_id = place_take_profit_native(actual_symbol, position_id, tp_final)
+            sl_order_id = place_stop_loss_native(actual_symbol, position_id, sl_final, position_side)
+        tp_order_id = place_take_profit_native(actual_symbol, position_id, tp_final, position_side)
         if not tp_order_id:
             time.sleep(2)
-            tp_order_id = place_take_profit_native(actual_symbol, position_id, tp_final)
+            tp_order_id = place_take_profit_native(actual_symbol, position_id, tp_final, position_side)
 
         logger.info(f"{'='*60}\n")
         logger.info(f"✅ Trade completo: {action} {symbol} | Entry: {entry_price} | "
@@ -451,7 +481,7 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None,
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'SFP Bot v2.4 running!'
+    return 'SFP Bot v2.5 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -501,5 +531,5 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    logger.info(f"🚀 SFP Bot v2.4 iniciando en puerto {port}")
+    logger.info(f"🚀 SFP Bot v2.5 iniciando en puerto {port}")
     app.run(host='0.0.0.0', port=port, debug=False)
