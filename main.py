@@ -210,28 +210,34 @@ def cancel_tpsl_order(symbol, order_id):
     return result and result.get('code') == 0
 
 def place_stop_loss(symbol, position_id, sl_price):
-    """SL nativo con payload MÍNIMO (3 campos) — como el discord bot."""
+    """SL nativo con slOrderType MARKET (requerido por Bitunix)."""
     print(f"🛡️ Colocando SL en {sl_price} para {symbol}...")
     sl_price_rounded = round(sl_price, get_price_precision(sl_price))
+    
     existing = get_pending_tpsl_orders(symbol, position_id)
     if existing:
         oid = existing.get('orderId')
         if oid:
             cancel_tpsl_order(symbol, oid)
             time.sleep(1)
+    
+    # ═══ FIX: Agregar slOrderType MARKET (Bitunix lo requiere) ═══
     data = {
         'symbol': symbol,
         'positionId': str(position_id),
-        'slPrice': str(sl_price_rounded)
+        'slPrice': str(sl_price_rounded),
+        'slOrderType': 'MARKET'  # ← ESTO ES LO QUE FALTABA
     }
+    
     result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
                              data=data, auth=True)
+    
     if result and result.get('code') == 0:
         print(f"✅ Stop Loss colocado: {sl_price_rounded}")
         return result.get('data')
     print(f"⚠️ Error colocando SL: {result}")
     return None
-
+    
 def place_take_profit(symbol, position_id, tp_price):
     """TP nativo con payload MÍNIMO (3 campos) — simétrico al SL."""
     print(f"🎯 Colocando TP en {tp_price} para {symbol}...")
