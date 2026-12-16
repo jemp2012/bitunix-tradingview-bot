@@ -43,6 +43,10 @@ LIMIT_TIMEOUT_MINUTES = int(os.environ.get('LIMIT_TIMEOUT_MINUTES', '15'))
 SFP_ALERT_MODE = os.environ.get('SFP_ALERT_MODE', 'CONFIRMATION')
 MAX_WICK_PCT = float(os.environ.get('MAX_WICK_PCT', '1.0'))
 
+# Verificación de SL/TP
+VERIFY_RETRIES = int(os.environ.get('VERIFY_RETRIES', '3'))
+VERIFY_WAIT_SECONDS = int(os.environ.get('VERIFY_WAIT_SECONDS', '2'))
+
 # ════════════════════════════════════════════════════════════════════════════
 # LISTA DE BIG CAPS
 # ════════════════════════════════════════════════════════════════════════════
@@ -50,7 +54,7 @@ BIG_CAP_LIST = [
     'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'ADA', 'DOGE', 'AVAX',
     'DOT', 'LINK', 'MATIC', 'LTC', 'BCH', 'UNI', 'ATOM', 'NEAR',
     'APT', 'ARB', 'OP', 'FIL', 'TRX', 'TON', 'SUI', 'PEPE', 'SHIB',
-    'TAO', 'ENS', 'WLD', 'THETA', 'RAY', 'LDO', 'TIA', 'AAVE'
+    'TAO', 'ENS', 'WLD', 'THETA', 'RAY', 'LDO', 'TIA', 'COMP', 'AAVE'
 ]
 
 RISK_CONFIG = {
@@ -59,20 +63,9 @@ RISK_CONFIG = {
 }
 
 # ════════════════════════════════════════════════════════════════════════════
-# CACHÉ DE FILTROS (step_size / min_qty / price_step)
+# CACHÉ DE FILTROS DE SÍMBOLO
 # ════════════════════════════════════════════════════════════════════════════
 _symbol_filters_cache = {}
-
-def _fallback_price_step(price):
-    """Estima el tick por magnitud si Bitunix no devuelve priceScale."""
-    if price >= 1000: return 0.01
-    elif price >= 100: return 0.01
-    elif price >= 10: return 0.001
-    elif price >= 1: return 0.0001
-    elif price >= 0.1: return 0.00001
-    elif price >= 0.01: return 0.000001
-    elif price >= 0.001: return 0.0000001
-    else: return 0.00000001
 
 def get_symbol_filters(symbol):
     if symbol in _symbol_filters_cache:
@@ -87,7 +80,6 @@ def get_symbol_filters(symbol):
         if isinstance(data, dict):
             step_size = float(data.get('stepSize') or data.get('quantityStep') or 0.001) or 0.001
             min_qty = float(data.get('minQty') or data.get('minQuantity') or 0.001) or 0.001
-            # ═══ FIX A: leer priceScale (entero de decimales) o tickSize ═══
             price_scale = data.get('priceScale')
             tick = data.get('tickSize') or data.get('priceStep')
             if price_scale is not None:
@@ -97,8 +89,6 @@ def get_symbol_filters(symbol):
                     price_step = float(tick) if tick else 0.01
             elif tick:
                 price_step = float(tick)
-            else:
-                price_step = 0.01
     _symbol_filters_cache[symbol] = {'step_size': step_size, 'min_qty': min_qty, 'price_step': price_step}
     logger.info(f"📊 Filtros {symbol}: qtyStep={step_size}, minQty={min_qty}, priceTick={price_step}")
     return _symbol_filters_cache[symbol]
@@ -187,14 +177,12 @@ def get_price_precision(price):
     else: return 8
 
 def place_order(symbol, side, qty, price=None, time_in_force='GTC', reduce_only=False):
-    """Entrada. Precio redondeado al tick REAL (round, no floor)."""
     order_type = 'MARKET' if price is None else 'LIMIT'
     filters = get_symbol_filters(symbol)
     step_size = filters['step_size']
     min_qty = filters['min_qty']
     price_step = filters['price_step']
 
-    # Cantidad al step (round)
     qty = round(qty / step_size) * step_size
     qty = round(qty, 10)
     if qty < min_qty:
@@ -204,7 +192,6 @@ def place_order(symbol, side, qty, price=None, time_in_force='GTC', reduce_only=
         return None, None
     qty_str = f"{qty:.10f}".rstrip('0').rstrip('.')
 
-    # ═══ FIX A: precio al tick real (round) ═══
     if price is not None:
         price = round(price / price_step) * price_step
         price = round(price, 10)
@@ -265,57 +252,113 @@ def get_position_id(symbol):
                 return position_id, position_qty
     return None, 0
 
-def _extract_order_id(result):
-    """FIX C: parseo robusto del id + log cruda."""
-    raw = result.get('data') if result else None
-    if isinstance(raw, dict):
-        return (raw.get('orderId') or raw.get('id') or raw.get('entrustId')
-                or raw.get('slOrderId') or raw.get('tpOrderId'))
-    if isinstance(raw, (int, str)):
-        return raw
-    return None
-
-def place_stop_loss_native(symbol, position_id, sl_price, position_side):
-    """FIX B: payload COMPLETO con triggerType + orderType MARKET."""
-    logger.info(f"🛡️ SL nativo @ {sl_price} para {symbol} ({position_side})")
-    data = {
-        'symbol': symbol,
-        'positionId': str(position_id),
-        'slPrice': str(round(sl_price, get_price_precision(sl_price))),
-        'slOrderType': 'MARKET',          # ← se ejecuta a mercado al tocar
-        'slTriggerType': 'CONTRACT_PRICE',# ← dispara con último precio
-        'side': position_side             # 'LONG' / 'SHORT'
-    }
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
-                             data=data, auth=True)
-    logger.info(f"📦 Respuesta SL: {result}")
+def get_open_orders(symbol):
+    """Consulta órdenes abiertas del símbolo (para verificar SL LIMIT reduceOnly)."""
+    result = bitunix_request('GET', '/api/v1/futures/trade/open_orders',
+                             params={'symbol': symbol}, auth=True, max_retries=1)
     if result and result.get('code') == 0:
-        oid = _extract_order_id(result)
-        logger.info(f"✅ SL nativo colocado: {oid}")
-        return oid
-    logger.error(f"❌ Error SL nativo: {result}")
-    return None
+        data = result.get('data', [])
+        if isinstance(data, dict):
+            data = data.get('list', data.get('orders', []))
+        return data if isinstance(data, list) else []
+    return []
+
+def get_pending_tpsl_orders(symbol):
+    """Consulta órdenes TP/SL nativas pendientes."""
+    result = bitunix_request('GET', '/api/v1/futures/tpsl/get_pending_orders',
+                             params={'symbol': symbol}, auth=True, max_retries=1)
+    if result and result.get('code') == 0:
+        data = result.get('data', [])
+        if isinstance(data, dict):
+            data = data.get('list', data.get('orders', []))
+        return data if isinstance(data, list) else []
+    return []
+
+def _price_matches(found, expected, tol=0.0006):
+    """Compara precios con tolerancia de 0.06%."""
+    try:
+        found = float(found); expected = float(expected)
+    except (ValueError, TypeError):
+        return False
+    if expected == 0:
+        return False
+    return abs(found - expected) / expected <= tol
+
+def place_stop_loss_limit(symbol, position_qty, sl_price, position_side):
+    """SL como orden LIMIT reduceOnly (visible en gráfico, ejecuta al tocar)."""
+    close_side = 'SELL' if position_side == 'LONG' else 'BUY'
+    sl_rounded = round(sl_price, get_price_precision(sl_price))
+    qty_str = f"{position_qty:.10f}".rstrip('0').rstrip('.')
+    logger.info(f"🛡️ SL LIMIT @ {sl_rounded} para {symbol} ({position_side})")
+    data = {
+        'symbol': symbol, 'qty': qty_str, 'side': close_side,
+        'tradeSide': 'CLOSE', 'orderType': 'LIMIT',
+        'price': str(sl_rounded), 'timeInForce': 'GTC', 'reduceOnly': True
+    }
+    result = bitunix_request('POST', '/api/v1/futures/trade/place_order', data=data, auth=True)
+    if result and result.get('code') == 0:
+        oid = result.get('data', {}).get('orderId') if isinstance(result.get('data'), dict) else result.get('data')
+        logger.info(f"📤 SL enviado a Bitunix: {oid}")
+        return oid, sl_rounded
+    logger.error(f"❌ Error SL: {result}")
+    return None, sl_rounded
 
 def place_take_profit_native(symbol, position_id, tp_price, position_side):
-    """FIX B: payload COMPLETO con triggerType + orderType MARKET."""
-    logger.info(f"🎯 TP nativo @ {tp_price} para {symbol} ({position_side})")
+    """TP nativo de Bitunix."""
+    tp_rounded = round(tp_price, get_price_precision(tp_price))
+    logger.info(f"🎯 TP nativo @ {tp_rounded} para {symbol} ({position_side})")
     data = {
-        'symbol': symbol,
-        'positionId': str(position_id),
-        'tpPrice': str(round(tp_price, get_price_precision(tp_price))),
-        'tpOrderType': 'MARKET',
-        'tpTriggerType': 'CONTRACT_PRICE',
-        'side': position_side
+        'symbol': symbol, 'positionId': str(position_id),
+        'tpPrice': str(tp_rounded), 'tpOrderType': 'MARKET',
+        'tpTriggerType': 'CONTRACT_PRICE', 'side': position_side
     }
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
-                             data=data, auth=True)
-    logger.info(f"📦 Respuesta TP: {result}")
+    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', data=data, auth=True)
     if result and result.get('code') == 0:
-        oid = _extract_order_id(result)
-        logger.info(f"✅ TP nativo colocado: {oid}")
-        return oid
-    logger.error(f"❌ Error TP nativo: {result}")
-    return None
+        oid = result.get('data', {}).get('orderId') if isinstance(result.get('data'), dict) else result.get('data')
+        logger.info(f"📤 TP enviado a Bitunix: {oid}")
+        return oid, tp_rounded
+    logger.error(f"❌ Error TP: {result}")
+    return None, tp_rounded
+
+# ════════════════════════════════════════════════════════════════════════════
+# VERIFICACIÓN POST-COLOCACIÓN (CONFIRMACIÓN DE BITUNIX)
+# ════════════════════════════════════════════════════════════════════════════
+def verify_sl_placed(symbol, sl_price, position_side):
+    """Confirma que el SL LIMIT reduceOnly existe en órdenes abiertas de Bitunix."""
+    close_side = 'SELL' if position_side == 'LONG' else 'BUY'
+    for attempt in range(VERIFY_RETRIES):
+        time.sleep(VERIFY_WAIT_SECONDS)
+        open_orders = get_open_orders(symbol)
+        for o in open_orders:
+            o_side = (o.get('side') or '').upper()
+            o_price = o.get('price') or o.get('avgPrice') or o.get('orderPrice')
+            is_close = o.get('tradeSide') == 'CLOSE' or o.get('reduceOnly') in (True, 'true', 'True')
+            if o_side == close_side and is_close and _price_matches(o_price, sl_price):
+                logger.info(f"✅ SL VERIFICADO en Bitunix @ {sl_price} (intentos: {attempt+1})")
+                return True
+        logger.info(f"🔍 SL no confirmado aún (intento {attempt+1}/{VERIFY_RETRIES}). Reintentando colocación...")
+        if attempt < VERIFY_RETRIES - 1:
+            _, sl_rounded = place_stop_loss_limit(symbol, get_position_id(symbol)[1], sl_price, position_side)
+            sl_price = sl_rounded
+    logger.error(f"❌ SL NO CONFIRMADO en Bitunix después de {VERIFY_RETRIES} intentos @ {sl_price}")
+    return False
+
+def verify_tp_placed(symbol, tp_price, position_id):
+    """Confirma que el TP nativo existe en órdenes pendientes de Bitunix."""
+    for attempt in range(VERIFY_RETRIES):
+        time.sleep(VERIFY_WAIT_SECONDS)
+        tpsl = get_pending_tpsl_orders(symbol)
+        for o in tpsl:
+            o_tp = o.get('tpPrice') or o.get('price')
+            if _price_matches(o_tp, tp_price):
+                logger.info(f"✅ TP VERIFICADO en Bitunix @ {tp_price} (intentos: {attempt+1})")
+                return True
+        logger.info(f"🔍 TP no confirmado aún (intento {attempt+1}/{VERIFY_RETRIES}). Reintentando colocación...")
+        if attempt < VERIFY_RETRIES - 1:
+            _, tp_rounded = place_take_profit_native(symbol, position_id, tp_price, '')
+            tp_price = tp_rounded
+    logger.error(f"❌ TP NO CONFIRMADO en Bitunix después de {VERIFY_RETRIES} intentos @ {tp_price}")
+    return False
 
 # ════════════════════════════════════════════════════════════════════════════
 # RIESGO
@@ -446,19 +489,29 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None,
             logger.error("❌ No se pudo obtener positionId. Trade sin SL/TP."); return
         logger.info(f"✅ Position ID: {position_id} | Qty: {position_qty}")
 
-        # ═══ SL Y TP NATIVOS (payload completo) ═══
-        sl_order_id = place_stop_loss_native(actual_symbol, position_id, sl_final, position_side)
-        if not sl_order_id:
-            time.sleep(2)
-            sl_order_id = place_stop_loss_native(actual_symbol, position_id, sl_final, position_side)
-        tp_order_id = place_take_profit_native(actual_symbol, position_id, tp_final, position_side)
-        if not tp_order_id:
-            time.sleep(2)
-            tp_order_id = place_take_profit_native(actual_symbol, position_id, tp_final, position_side)
+        # ═══ COLOCAR SL (LIMIT reduceOnly) ═══
+        sl_order_id, sl_rounded = place_stop_loss_limit(actual_symbol, position_qty, sl_final, position_side)
+        # ═══ COLOCAR TP (nativo) ═══
+        tp_order_id, tp_rounded = place_take_profit_native(actual_symbol, position_id, tp_final, position_side)
+
+        # ═══ VERIFICACIÓN CON BITUNIX (CONFIRMACIÓN) ═══
+        logger.info(f"\n🔐 VERIFICANDO colocación con Bitunix...")
+        sl_ok = verify_sl_placed(actual_symbol, sl_rounded, position_side)
+        tp_ok = verify_tp_placed(actual_symbol, tp_rounded, position_id)
 
         logger.info(f"{'='*60}\n")
-        logger.info(f"✅ Trade completo: {action} {symbol} | Entry: {entry_price} | "
-                    f"SL: {sl_final} | TP: {tp_final}")
+        if sl_ok and tp_ok:
+            logger.info(f"✅✅ TRADE COMPLETO Y VERIFICADO: {action} {symbol} | "
+                        f"Entry: {entry_price} | SL: {sl_rounded} | TP: {tp_rounded}")
+        elif sl_ok and not tp_ok:
+            logger.warning(f"⚠️ TRADE: SL verificado, TP NO. {action} {symbol} | "
+                           f"Entry: {entry_price} | SL: {sl_rounded} | TP: {tp_rounded}")
+        elif not sl_ok and tp_ok:
+            logger.warning(f"⚠️ TRADE: TP verificado, SL NO. {action} {symbol} | "
+                           f"Entry: {entry_price} | SL: {sl_rounded} | TP: {tp_rounded}")
+        else:
+            logger.error(f"❌❌ TRADE SIN PROTECCIÓN: ni SL ni TP verificados. {action} {symbol} | "
+                         f"Entry: {entry_price} | SL: {sl_rounded} | TP: {tp_rounded}")
 
     except Exception as e:
         logger.error(f"❌ Error execute_order: {e}")
@@ -481,7 +534,7 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None,
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'SFP Bot v2.5 running!'
+    return 'SFP Bot v2.6 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -531,5 +584,5 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    logger.info(f"🚀 SFP Bot v2.5 iniciando en puerto {port}")
+    logger.info(f"🚀 SFP Bot v2.6 iniciando en puerto {port}")
     app.run(host='0.0.0.0', port=port, debug=False)
