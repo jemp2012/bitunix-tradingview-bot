@@ -408,7 +408,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         if balance <= 0:
             print("❌ Balance 0"); return
 
-                set_leverage(symbol, LEVERAGE)
+        set_leverage(symbol, LEVERAGE)
         quantity = calculate_quantity(balance, entry_price, POSITION_SIZE_PERCENT, LEVERAGE)
         print(f"💰 Cantidad: {quantity}")
 
