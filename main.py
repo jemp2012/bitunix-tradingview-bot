@@ -209,38 +209,36 @@ def cancel_tpsl_order(symbol, order_id):
         'symbol': symbol, 'orderId': str(order_id)}, auth=True)
     return result and result.get('code') == 0
 
-def place_stop_loss_limit(symbol, position_qty, sl_price, position_side):
-    """SL como orden LIMIT reduceOnly (visible en gráfico, ejecuta al tocar)."""
-    print(f"🛡️ Colocando SL LIMIT @ {sl_price} para {symbol} ({position_side})")
+def place_stop_loss(symbol, position_id, sl_price):
+    """SL nativo con payload mínimo (3 campos) — como el discord bot."""
+    print(f"🛡️ Colocando SL en {sl_price} para {symbol}...")
     
-    # Determinar el lado de cierre (opuesto a la posición)
-    close_side = 'SELL' if position_side == 'LONG' else 'BUY'
+    # NO redondear el precio — usar el valor exacto del webhook
+    sl_price_str = f"{sl_price:.10f}".rstrip('0').rstrip('.')
     
-    # Redondear precio
-    sl_rounded = round(sl_price, get_price_precision(sl_price))
+    # Cancelar SL existente si hay
+    existing = get_pending_tpsl_orders(symbol, position_id)
+    if existing:
+        oid = existing.get('orderId')
+        if oid:
+            cancel_tpsl_order(symbol, oid)
+            time.sleep(1)
     
-    # Formatear cantidad
-    qty_str = f"{position_qty:.10f}".rstrip('0').rstrip('.')
-    
+    # Payload mínimo de 3 campos (como el discord bot)
     data = {
         'symbol': symbol,
-        'qty': qty_str,
-        'side': close_side,
-        'tradeSide': 'CLOSE',
-        'orderType': 'LIMIT',
-        'price': str(sl_rounded),
-        'timeInForce': 'GTC',
-        'reduceOnly': True
+        'positionId': str(position_id),
+        'slPrice': sl_price_str  # ← Sin redondeo, formato flexible
     }
     
-    result = bitunix_request('POST', '/api/v1/futures/trade/place_order', data=data, auth=True)
+    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
+                             data=data, auth=True)
     
     if result and result.get('code') == 0:
-        order_id = result.get('data', {}).get('orderId') if isinstance(result.get('data'), dict) else result.get('data')
-        print(f"✅ SL LIMIT colocado: {order_id} @ {sl_rounded}")
-        return order_id
+        print(f"✅ Stop Loss colocado: {sl_price_str}")
+        return result.get('data')
     
-    print(f"❌ Error SL LIMIT: {result}")
+    print(f"⚠️ Error colocando SL: {result}")
     return None
     
 def place_take_profit(symbol, position_id, tp_price):
@@ -442,9 +440,8 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
 
         print(f"✅ Position ID: {position_id} | Qty: {position_qty}")
 
-        # ═══ COLOCAR SL COMO LIMIT reduceOnly ═══
-        position_side = 'LONG' if action == 'LONG' else 'SHORT'
-        sl_order_id = place_stop_loss_limit(actual_symbol, position_qty, sl_final, position_side)
+        # ═══ COLOCAR SL NATIVO (payload mínimo, sin redondeo) ═══
+        sl_result = place_stop_loss(actual_symbol, position_id, sl_final)
 
         # ═══ COLOCAR TP NATIVO (funciona bien) ═══
         tp_result = place_take_profit(actual_symbol, position_id, tp_final)
