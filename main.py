@@ -284,41 +284,89 @@ def _price_matches(found, expected, tol=0.0006):
         return False
     return abs(found - expected) / expected <= tol
 
-def place_stop_loss_limit(symbol, position_qty, sl_price, position_side):
-    """SL como orden LIMIT reduceOnly (visible en gráfico, ejecuta al tocar)."""
-    close_side = 'SELL' if position_side == 'LONG' else 'BUY'
+def place_stop_loss_native(symbol, position_id, sl_price, position_side):
+    """SL nativo con Mark Price trigger (como Neptune/3K)."""
+    logger.info(f"🛡️ SL nativo @ {sl_price} para {symbol} ({position_side})")
+    
     sl_rounded = round(sl_price, get_price_precision(sl_price))
-    qty_str = f"{position_qty:.10f}".rstrip('0').rstrip('.')
-    logger.info(f"🛡️ SL LIMIT @ {sl_rounded} para {symbol} ({position_side})")
+    
     data = {
-        'symbol': symbol, 'qty': qty_str, 'side': close_side,
-        'tradeSide': 'CLOSE', 'orderType': 'LIMIT',
-        'price': str(sl_rounded), 'timeInForce': 'GTC', 'reduceOnly': True
+        'symbol': symbol,
+        'positionId': str(position_id),
+        'slPrice': str(sl_rounded),
+        'slOrderType': 'MARKET',
+        'slTriggerType': 'MARK_PRICE',  # ← CAMBIO: Mark Price en lugar de Contract Price
+        'slTriggerPrice': str(sl_rounded),  # ← NUEVO: precio de trigger explícito
+        'side': position_side
     }
-    result = bitunix_request('POST', '/api/v1/futures/trade/place_order', data=data, auth=True)
+    
+    logger.info(f"📤 Payload SL: {json.dumps(data, indent=2)}")
+    
+    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', 
+                             data=data, auth=True)
+    
+    logger.info(f"📦 Respuesta SL completa: {json.dumps(result, indent=2)}")
+    
     if result and result.get('code') == 0:
-        oid = result.get('data', {}).get('orderId') if isinstance(result.get('data'), dict) else result.get('data')
-        logger.info(f"📤 SL enviado a Bitunix: {oid}")
-        return oid, sl_rounded
-    logger.error(f"❌ Error SL: {result}")
-    return None, sl_rounded
+        raw_data = result.get('data')
+        order_id = None
+        if isinstance(raw_data, dict):
+            order_id = (raw_data.get('orderId') or raw_data.get('id') or 
+                       raw_data.get('entrustId') or raw_data.get('slOrderId'))
+        elif isinstance(raw_data, (int, str)):
+            order_id = raw_data
+        
+        if order_id:
+            logger.info(f"✅ SL nativo colocado: {order_id} @ {sl_rounded}")
+        else:
+            logger.warning(f"⚠️ SL aceptado pero sin orderId: {raw_data}")
+        
+        return order_id
+    
+    logger.error(f"❌ Error SL nativo: {result}")
+    return None
 
 def place_take_profit_native(symbol, position_id, tp_price, position_side):
-    """TP nativo de Bitunix."""
+    """TP nativo con Mark Price trigger (como Neptune/3K)."""
+    logger.info(f"🎯 TP nativo @ {tp_price} para {symbol} ({position_side})")
+    
     tp_rounded = round(tp_price, get_price_precision(tp_price))
-    logger.info(f"🎯 TP nativo @ {tp_rounded} para {symbol} ({position_side})")
+    
     data = {
-        'symbol': symbol, 'positionId': str(position_id),
-        'tpPrice': str(tp_rounded), 'tpOrderType': 'MARKET',
-        'tpTriggerType': 'CONTRACT_PRICE', 'side': position_side
+        'symbol': symbol,
+        'positionId': str(position_id),
+        'tpPrice': str(tp_rounded),
+        'tpOrderType': 'MARKET',
+        'tpTriggerType': 'MARK_PRICE',  # ← CAMBIO: Mark Price en lugar de Contract Price
+        'tpTriggerPrice': str(tp_rounded),  # ← NUEVO: precio de trigger explícito
+        'side': position_side
     }
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', data=data, auth=True)
+    
+    logger.info(f"📤 Payload TP: {json.dumps(data, indent=2)}")
+    
+    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order', 
+                             data=data, auth=True)
+    
+    logger.info(f"📦 Respuesta TP completa: {json.dumps(result, indent=2)}")
+    
     if result and result.get('code') == 0:
-        oid = result.get('data', {}).get('orderId') if isinstance(result.get('data'), dict) else result.get('data')
-        logger.info(f"📤 TP enviado a Bitunix: {oid}")
-        return oid, tp_rounded
-    logger.error(f"❌ Error TP: {result}")
-    return None, tp_rounded
+        raw_data = result.get('data')
+        order_id = None
+        if isinstance(raw_data, dict):
+            order_id = (raw_data.get('orderId') or raw_data.get('id') or 
+                       raw_data.get('entrustId') or raw_data.get('tpOrderId'))
+        elif isinstance(raw_data, (int, str)):
+            order_id = raw_data
+        
+        if order_id:
+            logger.info(f"✅ TP nativo colocado: {order_id} @ {tp_rounded}")
+        else:
+            logger.warning(f"⚠️ TP aceptado pero sin orderId: {raw_data}")
+        
+        return order_id
+    
+    logger.error(f"❌ Error TP nativo: {result}")
+    return None
 
 # ════════════════════════════════════════════════════════════════════════════
 # VERIFICACIÓN POST-COLOCACIÓN (CONFIRMACIÓN DE BITUNIX)
