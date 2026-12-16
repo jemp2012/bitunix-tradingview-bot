@@ -20,8 +20,7 @@ POSITION_SIZE_PERCENT = float(os.environ.get('POSITION_SIZE_PERCENT', '1.0'))
 LEVERAGE = int(os.environ.get('LEVERAGE', '20'))
 SFP_ALERT_MODE = os.environ.get('SFP_ALERT_MODE', 'CONFIRMATION')
 
-# ═══ FIX #1: Entrada MARKET (como el discord bot) ═══
-# MARKET elimina el "Parameter error" de precio (TIA/AAVE/AVAX/ENS)
+# ═══ Entrada MARKET (como el discord bot) ═══
 ENTRY_ORDER_TYPE = os.environ.get('ENTRY_ORDER_TYPE', 'MARKET')  # 'MARKET' o 'LIMIT'
 LIMIT_TIMEOUT_MINUTES = int(os.environ.get('LIMIT_TIMEOUT_MINUTES', '15'))
 
@@ -140,7 +139,7 @@ def place_order(symbol, side, qty, price=None):
     if price is not None:
         price = round(price, get_price_precision(price))
 
-    # ═══ FIX #3: Brute-force de cantidad (como discord bot) ═══
+    # ═══ Brute-force de cantidad (como discord bot) ═══
     qty_variations = [
         str(qty), f"{qty:.2f}", f"{qty:.3f}", f"{qty:.4f}",
         str(round(qty, 2)), str(int(qty)), str(int(qty) + 1),
@@ -193,70 +192,59 @@ def get_position_id(symbol):
                 return position_id, position_qty
     return None, 0
 
+# ═══ FIX #1: retorna TODAS las órdenes TP/SL del positionId (lista) ═══
 def get_pending_tpsl_orders(symbol, position_id):
     result = bitunix_request('GET', '/api/v1/futures/tpsl/get_pending_orders',
                              params={'symbol': symbol}, auth=True)
     if result and result.get('code') == 0:
         data = result.get('data', [])
+        if isinstance(data, dict):
+            data = data.get('list', data.get('orders', []))
         if isinstance(data, list):
-            for order in data:
-                if str(order.get('positionId')) == str(position_id):
-                    return order
-    return None
+            return [o for o in data if str(o.get('positionId')) == str(position_id)]
+    return []
 
 def cancel_tpsl_order(symbol, order_id):
     result = bitunix_request('POST', '/api/v1/futures/tpsl/cancel_order', data={
         'symbol': symbol, 'orderId': str(order_id)}, auth=True)
     return result and result.get('code') == 0
 
-def place_stop_loss(symbol, position_id, sl_price):
-    """SL nativo con payload mínimo (3 campos) — como el discord bot, sin redondeo."""
-    print(f"🛡️ Colocando SL en {sl_price} para {symbol}...")
-    
-    # NO redondear el precio — usar el valor exacto del webhook
-    # Formato flexible: eliminar ceros innecesarios pero mantener decimales válidos
-    sl_price_str = f"{sl_price:.10f}".rstrip('0').rstrip('.')
-    
-    # Cancelar SL existente si hay
-    existing = get_pending_tpsl_orders(symbol, position_id)
-    if existing:
-        oid = existing.get('orderId')
+# ═══ FIX #2: SL + TP en UNA SOLA llamada (Bitunix los maneja como config única) ═══
+def place_tp_sl_combined(symbol, position_id, sl_price, tp_price):
+    """
+    Coloca SL y TP JUNTOS en una sola solicitud.
+    Bitunix trata /tpsl/position/place_order como un SET de la configuración:
+    enviar SL y TP por separado hace que el 2º sobrescriba y borre el 1º.
+    Por eso antes solo quedaba el TP.
+    """
+    print(f"🛡️🎯 Colocando SL={sl_price} + TP={tp_price} para {symbol}...")
+
+    sl_rounded = round(sl_price, get_price_precision(sl_price))
+    tp_rounded = round(tp_price, get_price_precision(tp_price))
+
+    # Cancelar cualquier TP/SL previo de esta posición
+    for o in get_pending_tpsl_orders(symbol, position_id):
+        oid = o.get('orderId')
         if oid:
             cancel_tpsl_order(symbol, oid)
-            time.sleep(1)
-    
-    # Payload mínimo de 3 campos (como el discord bot)
+            time.sleep(0.5)
+
+    # Payload mínimo con AMBOS precios (como el discord bot, pero unificados)
     data = {
         'symbol': symbol,
         'positionId': str(position_id),
-        'slPrice': sl_price_str  # ← Sin redondeo, formato flexible
+        'slPrice': str(sl_rounded),
+        'tpPrice': str(tp_rounded)
     }
-    
+
     result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
                              data=data, auth=True)
-    
+    print(f"📦 Respuesta SL+TP: {result}")
+
     if result and result.get('code') == 0:
-        print(f"✅ Stop Loss colocado: {sl_price_str}")
+        print(f"✅ SL+TP colocados juntos: SL={sl_rounded} TP={tp_rounded}")
         return result.get('data')
-    
-    print(f"⚠️ Error colocando SL: {result}")
-    return None
-    
-def place_take_profit(symbol, position_id, tp_price):
-    """TP nativo con payload MÍNIMO (3 campos) — simétrico al SL."""
-    print(f"🎯 Colocando TP en {tp_price} para {symbol}...")
-    tp_price_rounded = round(tp_price, get_price_precision(tp_price))
-    data = {
-        'symbol': symbol,
-        'positionId': str(position_id),
-        'tpPrice': str(tp_price_rounded)
-    }
-    result = bitunix_request('POST', '/api/v1/futures/tpsl/position/place_order',
-                             data=data, auth=True)
-    if result and result.get('code') == 0:
-        print(f"✅ Take Profit colocado: {tp_price_rounded}")
-        return result.get('data')
-    print(f"⚠️ Error colocando TP: {result}")
+    print(f"⚠️ Error colocando SL+TP: {result}")
     return None
 
 def get_current_price(symbol):
@@ -284,33 +272,37 @@ def get_current_price(symbol):
     return None
 
 # ════════════════════════════════════════════════════════════════════════════
-# VERIFICACIÓN POST-COLOCACIÓN (confirmación con Bitunix)
+# VERIFICACIÓN POST-COLOCACIÓN (escanea TODA la lista)
 # ════════════════════════════════════════════════════════════════════════════
+def _price_matches(found, expected, tol=0.0008):
+    """Compara precios con tolerancia de 0.08%."""
+    try:
+        found = float(found); expected = float(expected)
+    except (ValueError, TypeError):
+        return False
+    if expected == 0:
+        return False
+    return abs(found - expected) / expected <= tol
+
 def verify_sltp_placed(symbol, position_id, sl_price, tp_price):
     """Confirma que SL y TP existen como órdenes pendientes en Bitunix."""
+    has_sl = has_tp = False
     for attempt in range(3):
         time.sleep(2)
-        order = get_pending_tpsl_orders(symbol, position_id)
-        if order:
-            has_sl = order.get('slPrice') is not None
-            has_tp = order.get('tpPrice') is not None
-            if has_sl and has_tp:
-                print(f"✅ VERIFICADO: SL y TP activos en Bitunix (intento {attempt+1})")
-                return True, True
-            elif has_sl:
-                print(f"⚠️ VERIFICADO: solo SL activo (intento {attempt+1})")
-                return True, False
-            elif has_tp:
-                print(f"⚠️ VERIFICADO: solo TP activo (intento {attempt+1})")
-                return False, True
-        print(f"🔍 SL/TP aún no confirmados (intento {attempt+1}/3)...")
-    print(f"❌ SL/TP NO confirmados en Bitunix")
-    return False, False
+        orders = get_pending_tpsl_orders(symbol, position_id)
+        has_sl = any(o.get('slPrice') and _price_matches(o.get('slPrice'), sl_price) for o in orders)
+        has_tp = any(o.get('tpPrice') and _price_matches(o.get('tpPrice'), tp_price) for o in orders)
+        if has_sl and has_tp:
+            print(f"✅ VERIFICADO: SL y TP activos en Bitunix (intento {attempt+1})")
+            return True, True
+        print(f"🔍 SL={has_sl} TP={has_tp} (intento {attempt+1}/3)...")
+    print(f"❌ NO confirmados en Bitunix (SL={has_sl}, TP={has_tp})")
+    return has_sl, has_tp
 
 # ════════════════════════════════════════════════════════════════════════════
-# MONITOREO DE BE (opcional)
+# MONITOREO DE BE (opcional) — ahora usa llamada combinada
 # ════════════════════════════════════════════════════════════════════════════
-def monitor_be(symbol, entry_price, action, position_id):
+def monitor_be(symbol, entry_price, action, position_id, tp_price):
     """Mueve el SL a break-even cuando el PnL supera BE_ACTIVATION_PCT."""
     fee_buffer = FEE_BUFFER_PCT / 100
     be_price = entry_price * (1 + fee_buffer) if action == 'LONG' else entry_price * (1 - fee_buffer)
@@ -331,7 +323,8 @@ def monitor_be(symbol, entry_price, action, position_id):
                   else ((entry_price - price) / entry_price * 100)
             if pnl >= BE_ACTIVATION_PCT:
                 print(f"🛡️ BE ACTIVADO (PnL {pnl:.2f}%). Moviendo SL a {be_price:.6f}")
-                if place_stop_loss(symbol, pos_id, be_price):
+                # ═══ FIX: BE usa llamada combinada (mantiene el TP) ═══
+                if place_tp_sl_combined(symbol, pos_id, be_price, tp_price):
                     be_done = True
             time.sleep(10)
         except Exception as e:
@@ -441,11 +434,8 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
 
         print(f"✅ Position ID: {position_id} | Qty: {position_qty}")
 
-        # ═══ COLOCAR SL NATIVO (payload mínimo, sin redondeo) ═══
-        sl_result = place_stop_loss(actual_symbol, position_id, sl_final)
-
-        # ═══ COLOCAR TP NATIVO (funciona bien) ═══
-        tp_result = place_take_profit(actual_symbol, position_id, tp_final)
+        # ═══ FIX: COLOCAR SL + TP EN UNA SOLA LLAMADA ═══
+        combined_result = place_tp_sl_combined(actual_symbol, position_id, sl_final, tp_final)
 
         # ═══ VERIFICACIÓN CON BITUNIX ═══
         sl_ok, tp_ok = verify_sltp_placed(actual_symbol, position_id, sl_final, tp_final)
@@ -454,7 +444,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         if ENABLE_BE:
             threading.Thread(
                 target=monitor_be,
-                args=(actual_symbol, entry_price, action, position_id),
+                args=(actual_symbol, entry_price, action, position_id, tp_final),
                 daemon=True
             ).start()
 
@@ -486,11 +476,19 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None):
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'SFP Bot v3.0 running!'
+    return 'SFP Bot v3.1 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
     return jsonify({'status': 'ok'}), 200
+
+# ═══ Endpoint de diagnóstico (temporal): muestra órdenes TP/SL crudas ═══
+@app.route('/debug/tpsl', methods=['GET'])
+def debug_tpsl():
+    sym = request.args.get('symbol', '')
+    result = bitunix_request('GET', '/api/v1/futures/tpsl/get_pending_orders',
+                             params={'symbol': sym}, auth=True)
+    return jsonify(result), 200
 
 @app.route('/webhook', methods=['POST'])
 def webhook():
@@ -541,5 +539,5 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    print(f"🚀 SFP Bot v3.0 iniciando en puerto {port}")
+    print(f"🚀 SFP Bot v3.1 iniciando en puerto {port}")
     app.run(host='0.0.0.0', port=port, debug=False)
