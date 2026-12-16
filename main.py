@@ -408,9 +408,22 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         if balance <= 0:
             print("❌ Balance 0"); return
 
-        set_leverage(symbol, LEVERAGE)
+                set_leverage(symbol, LEVERAGE)
         quantity = calculate_quantity(balance, entry_price, POSITION_SIZE_PERCENT, LEVERAGE)
         print(f"💰 Cantidad: {quantity}")
+
+        # ═══ FILTRO DE SIZING (riesgo real por trade) ═══
+        max_risk_pct = float(os.environ.get('MAX_RISK_PCT', '2.0'))
+        notional = quantity * entry_price
+        risk_usd = notional * (abs(entry_price - sl_final) / entry_price)
+        risk_pct = (risk_usd / balance) * 100
+
+        print(f"📊 Riesgo real: {risk_usd:.2f} USDT ({risk_pct:.2f}% del balance)")
+
+        if risk_pct > max_risk_pct:
+            print(f"⚠️ Sizing excede {max_risk_pct}%: riesgo real={risk_pct:.2f}%. Señal rechazada.")
+            return
+
         side = 'BUY' if action == 'LONG' else 'SELL'
 
         # ═══ COLOCAR ENTRADA (MARKET por defecto) ═══
