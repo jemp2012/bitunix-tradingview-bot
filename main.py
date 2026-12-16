@@ -210,10 +210,11 @@ def cancel_tpsl_order(symbol, order_id):
     return result and result.get('code') == 0
 
 def place_stop_loss(symbol, position_id, sl_price):
-    """SL nativo con payload mínimo (3 campos) — como el discord bot."""
+    """SL nativo con payload mínimo (3 campos) — como el discord bot, sin redondeo."""
     print(f"🛡️ Colocando SL en {sl_price} para {symbol}...")
     
     # NO redondear el precio — usar el valor exacto del webhook
+    # Formato flexible: eliminar ceros innecesarios pero mantener decimales válidos
     sl_price_str = f"{sl_price:.10f}".rstrip('0').rstrip('.')
     
     # Cancelar SL existente si hay
