@@ -24,10 +24,11 @@ SFP_ALERT_MODE = os.environ.get('SFP_ALERT_MODE', 'CONFIRMATION')
 ENTRY_ORDER_TYPE = os.environ.get('ENTRY_ORDER_TYPE', 'MARKET')  # 'MARKET' o 'LIMIT'
 LIMIT_TIMEOUT_MINUTES = int(os.environ.get('LIMIT_TIMEOUT_MINUTES', '15'))
 
-# ═══ BE opcional (desactivado para test de ratio fijo SFP) ═══
-ENABLE_BE = os.environ.get('ENABLE_BE', 'false').lower() == 'true'
-BE_ACTIVATION_PCT = float(os.environ.get('BE_ACTIVATION_PCT', '0.4'))
+# ═══ BE + TRAILING STOP (activados para proteger ganancias) ═══
+ENABLE_BE = os.environ.get('ENABLE_BE', 'true').lower() == 'true'
+BE_ACTIVATION_PCT = float(os.environ.get('BE_ACTIVATION_PCT', '0.75'))
 FEE_BUFFER_PCT = float(os.environ.get('FEE_BUFFER_PCT', '0.2'))
+TRAILING_DISTANCE_PCT = float(os.environ.get('TRAILING_DISTANCE_PCT', '1.0'))
 
 # ════════════════════════════════════════════════════════════════════════════
 # LISTA DE BIG CAPS (para fallback de SL/TP si el webhook no trae)
@@ -192,7 +193,7 @@ def get_position_id(symbol):
                 return position_id, position_qty
     return None, 0
 
-# ═══ FIX #1: retorna TODAS las órdenes TP/SL del positionId (lista) ═══
+# ═══ retorna TODAS las órdenes TP/SL del positionId (lista) ═══
 def get_pending_tpsl_orders(symbol, position_id):
     result = bitunix_request('GET', '/api/v1/futures/tpsl/get_pending_orders',
                              params={'symbol': symbol}, auth=True)
@@ -209,13 +210,12 @@ def cancel_tpsl_order(symbol, order_id):
         'symbol': symbol, 'orderId': str(order_id)}, auth=True)
     return result and result.get('code') == 0
 
-# ═══ FIX #2: SL + TP en UNA SOLA llamada (Bitunix los maneja como config única) ═══
+# ═══ SL + TP en UNA SOLA llamada (Bitunix los maneja como config única) ═══
 def place_tp_sl_combined(symbol, position_id, sl_price, tp_price):
     """
     Coloca SL y TP JUNTOS en una sola solicitud.
     Bitunix trata /tpsl/position/place_order como un SET de la configuración:
     enviar SL y TP por separado hace que el 2º sobrescriba y borre el 1º.
-    Por eso antes solo quedaba el TP.
     """
     print(f"🛡️🎯 Colocando SL={sl_price} + TP={tp_price} para {symbol}...")
 
@@ -229,7 +229,7 @@ def place_tp_sl_combined(symbol, position_id, sl_price, tp_price):
             cancel_tpsl_order(symbol, oid)
             time.sleep(0.5)
 
-    # Payload mínimo con AMBOS precios (como el discord bot, pero unificados)
+    # Payload mínimo con AMBOS precios
     data = {
         'symbol': symbol,
         'positionId': str(position_id),
@@ -300,38 +300,94 @@ def verify_sltp_placed(symbol, position_id, sl_price, tp_price):
     return has_sl, has_tp
 
 # ════════════════════════════════════════════════════════════════════════════
-# MONITOREO DE BE (opcional) — ahora usa llamada combinada
+# MONITOREO BE + TRAILING STOP (reemplaza monitor_be)
 # ════════════════════════════════════════════════════════════════════════════
-def monitor_be(symbol, entry_price, action, position_id, tp_price):
-    """Mueve el SL a break-even cuando el PnL supera BE_ACTIVATION_PCT."""
+def monitor_trade(symbol, entry_price, action, position_id, tp_price):
+    """
+    Monitoreo de BE + Trailing Stop.
+    - BE: cuando PnL >= BE_ACTIVATION_PCT (0.75%)
+    - Trailing: después del BE, SL sigue el máximo con TRAILING_DISTANCE_PCT (1%)
+    - TP nunca se mueve
+    """
     fee_buffer = FEE_BUFFER_PCT / 100
     be_price = entry_price * (1 + fee_buffer) if action == 'LONG' else entry_price * (1 - fee_buffer)
-    print(f"👁️ Monitor BE iniciado: {symbol} (BE en {be_price:.6f})")
-    be_done = False
+
+    print(f"👁️ Monitor iniciado: {symbol}")
+    print(f"   Entry: {entry_price} | BE en: {be_price:.6f} | TP: {tp_price}")
+    print(f"   BE activación: {BE_ACTIVATION_PCT}% | Trailing distancia: {TRAILING_DISTANCE_PCT}%")
+
+    be_activated = False
+    trailing_activated = False
+    highest_price = entry_price
+    lowest_price = entry_price
     errors = 0
-    while not be_done and errors < 3:
+
+    while errors < 3:
         try:
             pos_id, pos_qty = get_position_id(symbol)
             if pos_id is None:
-                print(f"✅ {symbol} cerrada. Monitor BE finalizado.")
+                print(f"✅ {symbol} cerrada. Monitor finalizado.")
                 break
-            price = get_current_price(symbol)
-            if not price:
-                errors += 1; time.sleep(10); continue
+
+            current_price = get_current_price(symbol)
+            if not current_price:
+                errors += 1
+                time.sleep(10)
+                continue
             errors = 0
-            pnl = ((price - entry_price) / entry_price * 100) if action == 'LONG' \
-                  else ((entry_price - price) / entry_price * 100)
-            if pnl >= BE_ACTIVATION_PCT:
-                print(f"🛡️ BE ACTIVADO (PnL {pnl:.2f}%). Moviendo SL a {be_price:.6f}")
-                # ═══ FIX: BE usa llamada combinada (mantiene el TP) ═══
+
+            # Calcular PnL %
+            if action == 'LONG':
+                pnl_pct = ((current_price - entry_price) / entry_price) * 100
+                if current_price > highest_price:
+                    highest_price = current_price
+            else:  # SHORT
+                pnl_pct = ((entry_price - current_price) / entry_price) * 100
+                if current_price < lowest_price:
+                    lowest_price = current_price
+
+            # ═══ FASE 1: BREAK EVEN ═══
+            if not be_activated and pnl_pct >= BE_ACTIVATION_PCT:
+                print(f"\n🛡️ BE ACTIVADO (PnL {pnl_pct:.2f}%). Moviendo SL a {be_price:.6f}")
                 if place_tp_sl_combined(symbol, pos_id, be_price, tp_price):
-                    be_done = True
+                    be_activated = True
+                    print(f"   ✅ SL movido a BE: {be_price:.6f}")
+                else:
+                    print(f"   ❌ Error moviendo SL a BE")
+
+            # ═══ FASE 2: TRAILING STOP (solo después del BE) ═══
+            if be_activated and not trailing_activated:
+                trailing_activated = True
+                print(f"   🎯 Trailing activado. Distancia: {TRAILING_DISTANCE_PCT}%")
+
+            if trailing_activated:
+                # Calcular nuevo SL basado en máximo/mínimo alcanzado
+                if action == 'LONG':
+                    new_sl = highest_price * (1 - TRAILING_DISTANCE_PCT / 100)
+                    # Solo mover si es mejor que el SL actual (BE)
+                    if new_sl > be_price:
+                        print(f"   📈 Trailing: SL de {be_price:.6f} → {new_sl:.6f} (máximo: {highest_price:.6f})")
+                        if place_tp_sl_combined(symbol, pos_id, new_sl, tp_price):
+                            be_price = new_sl  # Actualizar referencia
+                        else:
+                            print(f"   ❌ Error actualizando trailing")
+                else:  # SHORT
+                    new_sl = lowest_price * (1 + TRAILING_DISTANCE_PCT / 100)
+                    if new_sl < be_price:
+                        print(f"   📉 Trailing: SL de {be_price:.6f} → {new_sl:.6f} (mínimo: {lowest_price:.6f})")
+                        if place_tp_sl_combined(symbol, pos_id, new_sl, tp_price):
+                            be_price = new_sl
+                        else:
+                            print(f"   ❌ Error actualizando trailing")
+
             time.sleep(10)
+
         except Exception as e:
-            print(f"⚠️ Error monitor BE: {e}")
+            print(f"⚠️ Error monitor: {e}")
             errors += 1
             time.sleep(10)
-    print(f"🏁 Monitor BE finalizado {symbol}")
+
+    print(f"🏁 Monitor finalizado {symbol}")
 
 # ════════════════════════════════════════════════════════════════════════════
 # RIESGO (mejoras del SFP)
@@ -447,16 +503,16 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
 
         print(f"✅ Position ID: {position_id} | Qty: {position_qty}")
 
-        # ═══ FIX: COLOCAR SL + TP EN UNA SOLA LLAMADA ═══
+        # ═══ COLOCAR SL + TP EN UNA SOLA LLAMADA ═══
         combined_result = place_tp_sl_combined(actual_symbol, position_id, sl_final, tp_final)
 
         # ═══ VERIFICACIÓN CON BITUNIX ═══
         sl_ok, tp_ok = verify_sltp_placed(actual_symbol, position_id, sl_final, tp_final)
 
-        # ═══ MONITOR BE (opcional) ═══
+        # ═══ MONITOR BE + TRAILING (opcional) ═══
         if ENABLE_BE:
             threading.Thread(
-                target=monitor_be,
+                target=monitor_trade,
                 args=(actual_symbol, entry_price, action, position_id, tp_final),
                 daemon=True
             ).start()
@@ -489,7 +545,7 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None):
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'SFP Bot v3.1 running!'
+    return 'SFP Bot v3.2 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -552,5 +608,5 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    print(f"🚀 SFP Bot v3.1 iniciando en puerto {port}")
+    print(f"🚀 SFP Bot v3.2 iniciando en puerto {port}")
     app.run(host='0.0.0.0', port=port, debug=False)
