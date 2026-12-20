@@ -28,7 +28,7 @@ LIMIT_TIMEOUT_MINUTES = int(os.environ.get('LIMIT_TIMEOUT_MINUTES', '15'))
 ENABLE_BE = os.environ.get('ENABLE_BE', 'true').lower() == 'true'
 BE_ACTIVATION_PCT = float(os.environ.get('BE_ACTIVATION_PCT', '0.75'))
 FEE_BUFFER_PCT = float(os.environ.get('FEE_BUFFER_PCT', '0.2'))
-TRAILING_DISTANCE_PCT = float(os.environ.get('TRAILING_DISTANCE_PCT', '1.0'))
+TRAILING_DISTANCE_PCT = float(os.environ.get('TRAILING_DISTANCE_PCT', '1.5'))
 
 # ════════════════════════════════════════════════════════════════════════════
 # LISTA DE BIG CAPS (para fallback de SL/TP si el webhook no trae)
