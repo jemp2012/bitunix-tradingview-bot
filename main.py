@@ -300,13 +300,14 @@ def verify_sltp_placed(symbol, position_id, sl_price, tp_price):
 # ════════════════════════════════════════════════════════════════════════════
 # MONITOREO CON TP ESCALONADO + BE + TRAILING
 # ════════════════════════════════════════════════════════════════════════════
-def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_price, tp2_price, vol_class):
+def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_price, tp2_price, vol_class, tp_safety):
     """
     Monitoreo completo:
     - BE al 0.75% (o 50% de distancia a TP1)
     - TP1: cierra 34%, mantiene SL en BE
     - TP2: cierra 33%, mueve SL a precio de TP1 (asegura ganancia)
     - Runner (33%): trailing stop proporcional (50% de distancia a TP1)
+    - tp_safety: red de seguridad lejana para el TP nativo de Bitunix
     """
     fee_buffer = FEE_BUFFER_PCT / 100
     be_price = entry_price * (1 + fee_buffer) if action == 'LONG' else entry_price * (1 - fee_buffer)
@@ -328,6 +329,7 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
     print(f"   TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%)")
     print(f"   BE activación: {be_activation:.2f}% | Trailing: {trailing_distance_pct:.2f}%")
     print(f"   Cierres: TP1=34% | TP2=33% | Runner=33%")
+    print(f"   TP seguridad: {tp_safety:.6f} (red lejana)")
     
     # Estado del trade
     be_activated = False
@@ -374,7 +376,7 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
             # ═══ FASE 1: BREAK EVEN ═══
             if not be_activated and pnl_pct >= be_activation:
                 print(f"\n🛡️ BE ACTIVADO (PnL {pnl_pct:.2f}%). Moviendo SL a {be_price:.6f}")
-                if place_tp_sl_combined(symbol, pos_id, be_price, tp2_price):
+                if place_tp_sl_combined(symbol, pos_id, be_price, tp_safety):
                     be_activated = True
                     current_sl = be_price
                     print(f"   ✅ SL movido a BE: {be_price:.6f}")
@@ -405,7 +407,7 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
                 pos_id, remaining_qty = get_position_id(symbol)
                 if pos_id:
                     print(f"   🛡️ Moviendo SL a precio de TP1: {tp1_price:.6f}")
-                    place_tp_sl_combined(symbol, pos_id, tp1_price, tp2_price)
+                    place_tp_sl_combined(symbol, pos_id, tp1_price, tp_safety)
                     current_sl = tp1_price
                     print(f"   ✅ TP2 ejecutado. Qty restante: {remaining_qty}. SL en TP1: {tp1_price}")
                 
@@ -418,13 +420,13 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
                     new_sl = highest_price * (1 - trailing_distance_pct / 100)
                     if new_sl > current_sl:
                         print(f"   📈 Trailing runner: SL de {current_sl:.6f} → {new_sl:.6f} (máx: {highest_price:.6f})")
-                        place_tp_sl_combined(symbol, pos_id, new_sl, tp2_price)
+                        place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
                         current_sl = new_sl
                 else:
                     new_sl = lowest_price * (1 + trailing_distance_pct / 100)
                     if new_sl < current_sl:
                         print(f"   📉 Trailing runner: SL de {current_sl:.6f} → {new_sl:.6f} (mín: {lowest_price:.6f})")
-                        place_tp_sl_combined(symbol, pos_id, new_sl, tp2_price)
+                        place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
                         current_sl = new_sl
             
             time.sleep(10)
@@ -518,10 +520,14 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         if abs(tp2_price - entry_price) > max_tp2_distance:
             tp2_price = entry_price + (max_tp2_distance if tp1_distance > 0 else -max_tp2_distance)
         
+        # ═══ TP SAFETY: Red de seguridad lejana (15% lejos) ═══
+        tp_safety = entry_price * (1.15 if action == 'LONG' else 0.85)
+        
         tp1_distance_pct = abs(tp1_distance) / entry_price * 100
         tp2_distance_pct = abs(tp2_price - entry_price) / entry_price * 100
         
         print(f"📈 TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%)")
+        print(f"🛡️ TP Safety: {tp_safety:.6f} (red lejana 15%)")
         
         # ═══ CLASIFICACIÓN DE VOLATILIDAD ═══
         vol_class = get_volatility_class(symbol)
@@ -572,16 +578,16 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
 
         print(f"✅ Position ID: {position_id} | Qty: {position_qty}")
 
-        # ═══ COLOCAR SL INICIAL + TP2 como placeholder ═══
-        place_tp_sl_combined(actual_symbol, position_id, sl_final, tp2_price)
+        # ═══ COLOCAR SL INICIAL + TP SAFETY (red lejana) ═══
+        place_tp_sl_combined(actual_symbol, position_id, sl_final, tp_safety)
 
         # ═══ VERIFICACIÓN ═══
-        sl_ok, tp_ok = verify_sltp_placed(actual_symbol, position_id, sl_final, tp2_price)
+        sl_ok, tp_ok = verify_sltp_placed(actual_symbol, position_id, sl_final, tp_safety)
 
         # ═══ INICIAR MONITOR CON TP ESCALONADO ═══
         threading.Thread(
             target=monitor_trade,
-            args=(actual_symbol, entry_price, action, position_id, sl_final, tp1_price, tp2_price, vol_class),
+            args=(actual_symbol, entry_price, action, position_id, sl_final, tp1_price, tp2_price, vol_class, tp_safety),
             daemon=True
         ).start()
 
@@ -611,7 +617,7 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None):
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'SFP Bot v4.0 running!'
+    return 'SFP Bot v4.1 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -674,7 +680,7 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    print(f"🚀 SFP Bot v4.0 iniciando en puerto {port}")
+    print(f"🚀 SFP Bot v4.1 iniciando en puerto {port}")
     print(f"📊 Dirección: {TRADE_DIRECTION} | BE: {BE_ACTIVATION_PCT}% | Riesgo máx: {MAX_RISK_PCT}%")
     print(f"🚫 Pares pausados: {PAUSED_SYMBOLS}")
     app.run(host='0.0.0.0', port=port, debug=False)
