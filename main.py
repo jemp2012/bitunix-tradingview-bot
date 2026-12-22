@@ -38,7 +38,7 @@ MAX_RISK_PCT = float(os.environ.get('MAX_RISK_PCT', '2.0'))
 PAUSED_SYMBOLS = [s.strip() for s in os.environ.get('PAUSED_SYMBOLS', 'AAVEUSDT').split(',') if s.strip()]
 
 # ════════════════════════════════════════════════════════════════════════════
-# CLASIFICACIÓN DE VOLATILIDAD
+# CLASIFICACIÓN DE VOLATILIDAD (solo informativa, no gobierna TP)
 # ════════════════════════════════════════════════════════════════════════════
 LOW_VOLATILITY_CAPS = [
     'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'ADA', 'DOGE', 'AVAX',
@@ -48,7 +48,8 @@ LOW_VOLATILITY_CAPS = [
 ]
 
 def get_volatility_class(symbol):
-    """Retorna 'low_vol' o 'high_vol' según capitalización."""
+    """Retorna 'low_vol' o 'high_vol' según capitalización.
+    Nota: solo informativa, los TP los fija el webhook del Pine."""
     base = symbol.replace('USDT', '').replace('-USDT', '').replace('_USDT', '').replace('.P', '')
     return 'low_vol' if base in LOW_VOLATILITY_CAPS else 'high_vol'
 
@@ -298,11 +299,11 @@ def verify_sltp_placed(symbol, position_id, sl_price, tp_price):
     return has_sl, has_tp
 
 # ════════════════════════════════════════════════════════════════════════════
-# MONITOREO CON TP ESCALONADO + BE + TRAILING
+# MONITOREO ROBUSTO CON TP ESCALONADO + BE + TRAILING
 # ════════════════════════════════════════════════════════════════════════════
 def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_price, tp2_price, vol_class, tp_safety):
     """
-    Monitoreo completo:
+    Monitor robusto: tolera 5 fallos de API seguidos antes de rendirse.
     - BE al 0.75% (o 50% de distancia a TP1)
     - TP1: cierra 34%, mantiene SL en BE
     - TP2: cierra 33%, mueve SL a precio de TP1 (asegura ganancia)
@@ -311,59 +312,46 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
     """
     fee_buffer = FEE_BUFFER_PCT / 100
     be_price = entry_price * (1 + fee_buffer) if action == 'LONG' else entry_price * (1 - fee_buffer)
-    
-    # Calcular distancias
+
     tp1_distance_pct = abs(tp1_price - entry_price) / entry_price * 100
     tp2_distance_pct = abs(tp2_price - entry_price) / entry_price * 100
-    
-    # BE dinámico: mínimo entre 0.75% y 50% de distancia a TP1
     be_activation = min(BE_ACTIVATION_PCT, tp1_distance_pct * 0.5)
-    
-    # Trailing proporcional: 50% de distancia a TP1
     trailing_distance_pct = tp1_distance_pct * 0.5
-    
     close_side = 'SELL' if action == 'LONG' else 'BUY'
-    
+
     print(f"👁️ Monitor iniciado: {symbol} [{vol_class.upper()}]")
-    print(f"   Entry: {entry_price} | SL inicial: {sl_initial}")
-    print(f"   TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%)")
-    print(f"   BE activación: {be_activation:.2f}% | Trailing: {trailing_distance_pct:.2f}%")
+    print(f"   Entry: {entry_price} | SL: {sl_initial} | TP1: {tp1_price} | TP2: {tp2_price}")
+    print(f"   BE: {be_activation:.2f}% | Trailing: {trailing_distance_pct:.2f}%")
     print(f"   Cierres: TP1=34% | TP2=33% | Runner=33%")
-    print(f"   TP seguridad: {tp_safety:.6f} (red lejana)")
-    
-    # Estado del trade
-    be_activated = False
-    tp1_activated = False
-    tp2_activated = False
-    runner_active = False
-    
-    # Tracking de precios extremos para trailing
-    highest_price = entry_price
-    lowest_price = entry_price
-    
-    # Cantidad inicial y restante
+
+    be_activated = tp1_activated = tp2_activated = runner_active = False
+    highest_price = lowest_price = entry_price
     pos_id, initial_qty = get_position_id(symbol)
-    remaining_qty = initial_qty
+    if not pos_id:
+        pos_id = position_id
+    remaining_qty = initial_qty or 1
     current_sl = sl_initial
-    
-    errors = 0
-    
-    while errors < 3:
+    consecutive_pos_errors = 0   # ← no morir por 1 timeout
+
+    while consecutive_pos_errors < 5:   # ← tolera 5 fallos seguidos
         try:
             pos_id, current_qty = get_position_id(symbol)
-            if pos_id is None or current_qty <= 0:
-                print(f"✅ {symbol} cerrado (qty={current_qty}). Monitor finalizado.")
-                break
-            remaining_qty = current_qty
-            
-            current_price = get_current_price(symbol)
-            if not current_price:
-                errors += 1
+            if pos_id is None:
+                # ¿Realmente cerró o fue un timeout? Confirmar con 2 intentos más.
+                consecutive_pos_errors += 1
+                if consecutive_pos_errors >= 5:
+                    print(f"✅ {symbol} cerrada o API caída 5x. Monitor finaliza.")
+                    break
                 time.sleep(10)
                 continue
-            errors = 0
-            
-            # Actualizar máximo/mínimo para trailing
+            consecutive_pos_errors = 0
+            remaining_qty = current_qty
+
+            current_price = get_current_price(symbol)
+            if not current_price:
+                time.sleep(10)
+                continue
+
             if action == 'LONG':
                 pnl_pct = ((current_price - entry_price) / entry_price) * 100
                 if current_price > highest_price:
@@ -372,70 +360,57 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
                 pnl_pct = ((entry_price - current_price) / entry_price) * 100
                 if current_price < lowest_price:
                     lowest_price = current_price
-            
-            # ═══ FASE 1: BREAK EVEN ═══
+
+            # FASE 1: BE
             if not be_activated and pnl_pct >= be_activation:
-                print(f"\n🛡️ BE ACTIVADO (PnL {pnl_pct:.2f}%). Moviendo SL a {be_price:.6f}")
+                print(f"🛡️ BE ACTIVADO (PnL {pnl_pct:.2f}%). SL → {be_price:.6f}")
                 if place_tp_sl_combined(symbol, pos_id, be_price, tp_safety):
                     be_activated = True
                     current_sl = be_price
-                    print(f"   ✅ SL movido a BE: {be_price:.6f}")
-            
-            # ═══ FASE 2: TP1 - Cierra 34% ═══
+
+            # FASE 2: TP1 (34%)
             if not tp1_activated and pnl_pct >= tp1_distance_pct:
-                qty_to_close = initial_qty * 0.34
-                qty_to_close = round(qty_to_close, get_price_precision(current_price))
-                print(f"\n🎯 TP1 ACTIVADO (PnL {pnl_pct:.2f}%). Cerrando {qty_to_close} {symbol} (34%)")
-                
-                _, _ = place_order(symbol, close_side, qty_to_close, reduce_only=True)
+                qty_to_close = round(initial_qty * 0.34, get_price_precision(current_price))
+                print(f"🎯 TP1 (PnL {pnl_pct:.2f}%). Cierre {qty_to_close} (34%)")
+                place_order(symbol, close_side, qty_to_close, reduce_only=True)
                 tp1_activated = True
-                
                 time.sleep(2)
                 pos_id, remaining_qty = get_position_id(symbol)
-                print(f"   ✅ TP1 ejecutado. Qty restante: {remaining_qty}")
-            
-            # ═══ FASE 3: TP2 - Cierra 33% + SL a precio de TP1 ═══
+
+            # FASE 3: TP2 (33%) + SL a TP1
             if tp1_activated and not tp2_activated and pnl_pct >= tp2_distance_pct:
-                qty_to_close = initial_qty * 0.33
-                qty_to_close = round(qty_to_close, get_price_precision(current_price))
-                print(f"\n🎯 TP2 ACTIVADO (PnL {pnl_pct:.2f}%). Cerrando {qty_to_close} {symbol} (33%)")
-                
-                _, _ = place_order(symbol, close_side, qty_to_close, reduce_only=True)
+                qty_to_close = round(initial_qty * 0.33, get_price_precision(current_price))
+                print(f"🎯 TP2 (PnL {pnl_pct:.2f}%). Cierre {qty_to_close} (33%). SL → TP1 {tp1_price:.6f}")
+                place_order(symbol, close_side, qty_to_close, reduce_only=True)
                 tp2_activated = True
-                
                 time.sleep(2)
                 pos_id, remaining_qty = get_position_id(symbol)
                 if pos_id:
-                    print(f"   🛡️ Moviendo SL a precio de TP1: {tp1_price:.6f}")
                     place_tp_sl_combined(symbol, pos_id, tp1_price, tp_safety)
                     current_sl = tp1_price
-                    print(f"   ✅ TP2 ejecutado. Qty restante: {remaining_qty}. SL en TP1: {tp1_price}")
-                
-                runner_active = True
-                print(f"   🏃 Runner activado (33% restante). Trailing: {trailing_distance_pct:.2f}%")
-            
-            # ═══ FASE 4: RUNNER - Trailing Stop ═══
+                    runner_active = True
+                    print(f"🏃 Runner activado. Trailing {trailing_distance_pct:.2f}%")
+
+            # FASE 4: Runner trailing
             if runner_active and remaining_qty > 0:
                 if action == 'LONG':
                     new_sl = highest_price * (1 - trailing_distance_pct / 100)
                     if new_sl > current_sl:
-                        print(f"   📈 Trailing runner: SL de {current_sl:.6f} → {new_sl:.6f} (máx: {highest_price:.6f})")
+                        print(f"📈 Trailing: {current_sl:.6f} → {new_sl:.6f}")
                         place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
                         current_sl = new_sl
                 else:
                     new_sl = lowest_price * (1 + trailing_distance_pct / 100)
                     if new_sl < current_sl:
-                        print(f"   📉 Trailing runner: SL de {current_sl:.6f} → {new_sl:.6f} (mín: {lowest_price:.6f})")
+                        print(f"📉 Trailing: {current_sl:.6f} → {new_sl:.6f}")
                         place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
                         current_sl = new_sl
-            
+
             time.sleep(10)
-            
         except Exception as e:
             print(f"⚠️ Error monitor: {e}")
-            errors += 1
             time.sleep(10)
-    
+
     print(f"🏁 Monitor finalizado {symbol}")
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -529,9 +504,9 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         print(f"📈 TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%)")
         print(f"🛡️ TP Safety: {tp_safety:.6f} (red lejana 15%)")
         
-        # ═══ CLASIFICACIÓN DE VOLATILIDAD ═══
+        # ═══ CLASIFICACIÓN DE VOLATILIDAD (informativa) ═══
         vol_class = get_volatility_class(symbol)
-        print(f"📊 Volatilidad: {vol_class.upper()}")
+        print(f"📊 Capitalización: {vol_class.upper()}")
 
         existing_pos_id, existing_qty = get_position_id(symbol)
         if existing_pos_id is not None and existing_qty > 0:
@@ -584,7 +559,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         # ═══ VERIFICACIÓN ═══
         sl_ok, tp_ok = verify_sltp_placed(actual_symbol, position_id, sl_final, tp_safety)
 
-        # ═══ INICIAR MONITOR CON TP ESCALONADO ═══
+        # ═══ INICIAR MONITOR ROBUSTO CON TP ESCALONADO ═══
         threading.Thread(
             target=monitor_trade,
             args=(actual_symbol, entry_price, action, position_id, sl_final, tp1_price, tp2_price, vol_class, tp_safety),
@@ -617,7 +592,7 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None):
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'SFP Bot v4.1 running!'
+    return 'SFP Bot v4.2 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -680,7 +655,7 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    print(f"🚀 SFP Bot v4.1 iniciando en puerto {port}")
+    print(f"🚀 SFP Bot v4.2 iniciando en puerto {port}")
     print(f"📊 Dirección: {TRADE_DIRECTION} | BE: {BE_ACTIVATION_PCT}% | Riesgo máx: {MAX_RISK_PCT}%")
     print(f"🚫 Pares pausados: {PAUSED_SYMBOLS}")
     app.run(host='0.0.0.0', port=port, debug=False)
