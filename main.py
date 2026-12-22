@@ -495,8 +495,8 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         if abs(tp2_price - entry_price) > max_tp2_distance:
             tp2_price = entry_price + (max_tp2_distance if tp1_distance > 0 else -max_tp2_distance)
         
-        # ═══ TP SAFETY: Red de seguridad lejana (15% lejos) ═══
-        tp_safety = entry_price * (1.15 if action == 'LONG' else 0.85)
+        # ═══ TP SAFETY: Red de seguridad (1% más allá de TP2) ═══
+        tp_safety = tp2_price * (1.01 if action == 'LONG' else 0.99)
         
         tp1_distance_pct = abs(tp1_distance) / entry_price * 100
         tp2_distance_pct = abs(tp2_price - entry_price) / entry_price * 100
