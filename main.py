@@ -331,13 +331,13 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
         pos_id = position_id
     remaining_qty = initial_qty or 1
     current_sl = sl_initial
-    consecutive_pos_errors = 0   # ← no morir por 1 timeout
+    consecutive_pos_errors = 0
+    consecutive_price_errors = 0
 
-    while consecutive_pos_errors < 5:   # ← tolera 5 fallos seguidos
+    while consecutive_pos_errors < 5:
         try:
             pos_id, current_qty = get_position_id(symbol)
             if pos_id is None:
-                # ¿Realmente cerró o fue un timeout? Confirmar con 2 intentos más.
                 consecutive_pos_errors += 1
                 if consecutive_pos_errors >= 5:
                     print(f"✅ {symbol} cerrada o API caída 5x. Monitor finaliza.")
@@ -349,8 +349,13 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
 
             current_price = get_current_price(symbol)
             if not current_price:
+                consecutive_price_errors += 1
+                if consecutive_price_errors >= 5:
+                    print(f"⚠️ API de precios caída 5x. Monitor finaliza.")
+                    break
                 time.sleep(10)
                 continue
+            consecutive_price_errors = 0
 
             if action == 'LONG':
                 pnl_pct = ((current_price - entry_price) / entry_price) * 100
@@ -412,6 +417,155 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
             time.sleep(10)
 
     print(f"🏁 Monitor finalizado {symbol}")
+
+# ════════════════════════════════════════════════════════════════════════════
+# WATCHDOG: Monitor genérico para posiciones huérfanas (al arrancar)
+# ════════════════════════════════════════════════════════════════════════════
+def monitor_orphan_position(symbol, entry_price, action, position_id, sl_initial):
+    """
+    Monitor genérico para posiciones que quedaron abiertas tras un reinicio.
+    Solo activa BE + trailing (no escalonado, porque no conocemos TP1/TP2 originales).
+    """
+    fee_buffer = FEE_BUFFER_PCT / 100
+    be_price = entry_price * (1 + fee_buffer) if action == 'LONG' else entry_price * (1 - fee_buffer)
+    trailing_distance_pct = 1.5  # Valor por defecto para huérfanas
+    close_side = 'SELL' if action == 'LONG' else 'BUY'
+    tp_safety = entry_price * (1.15 if action == 'LONG' else 0.85)
+
+    print(f"🐕 Watchdog: Monitor huérfano iniciado para {symbol}")
+    print(f"   Entry: {entry_price} | SL inicial: {sl_initial} | BE: {be_price:.6f}")
+    print(f"   Trailing: {trailing_distance_pct}% | TP Safety: {tp_safety:.6f}")
+
+    be_activated = False
+    trailing_activated = False
+    highest_price = lowest_price = entry_price
+    current_sl = sl_initial
+    consecutive_errors = 0
+
+    while consecutive_errors < 5:
+        try:
+            pos_id, current_qty = get_position_id(symbol)
+            if pos_id is None:
+                consecutive_errors += 1
+                if consecutive_errors >= 5:
+                    print(f"✅ {symbol} cerrada. Watchdog finaliza.")
+                    break
+                time.sleep(10)
+                continue
+            consecutive_errors = 0
+
+            current_price = get_current_price(symbol)
+            if not current_price:
+                time.sleep(10)
+                continue
+
+            if action == 'LONG':
+                pnl_pct = ((current_price - entry_price) / entry_price) * 100
+                if current_price > highest_price:
+                    highest_price = current_price
+            else:
+                pnl_pct = ((entry_price - current_price) / entry_price) * 100
+                if current_price < lowest_price:
+                    lowest_price = current_price
+
+            # BE
+            if not be_activated and pnl_pct >= BE_ACTIVATION_PCT:
+                print(f"🛡️ BE ACTIVADO (PnL {pnl_pct:.2f}%). SL → {be_price:.6f}")
+                if place_tp_sl_combined(symbol, pos_id, be_price, tp_safety):
+                    be_activated = True
+                    current_sl = be_price
+                    trailing_activated = True
+
+            # Trailing
+            if trailing_activated:
+                if action == 'LONG':
+                    new_sl = highest_price * (1 - trailing_distance_pct / 100)
+                    if new_sl > current_sl:
+                        print(f"📈 Trailing: {current_sl:.6f} → {new_sl:.6f}")
+                        place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
+                        current_sl = new_sl
+                else:
+                    new_sl = lowest_price * (1 + trailing_distance_pct / 100)
+                    if new_sl < current_sl:
+                        print(f"📉 Trailing: {current_sl:.6f} → {new_sl:.6f}")
+                        place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
+                        current_sl = new_sl
+
+            time.sleep(10)
+        except Exception as e:
+            print(f"⚠️ Error watchdog: {e}")
+            consecutive_errors += 1
+            time.sleep(10)
+
+    print(f"🏁 Watchdog finalizado {symbol}")
+
+def startup_watchdog():
+    """Al arrancar, escanea posiciones abiertas y lanza monitores genéricos."""
+    print("\n" + "="*60)
+    print("🐕 WATCHDOG: Escaneando posiciones abiertas...")
+    print("="*60)
+
+    if not BITUNIX_API_KEY:
+        print("⚠️ Sin API Key. Watchdog omitido.")
+        return
+
+    result = bitunix_request('GET', '/api/v1/futures/position/get_pending_positions', auth=True)
+    if not result or result.get('code') != 0:
+        print("⚠️ No se pudieron obtener posiciones. Watchdog omitido.")
+        return
+
+    positions = result.get('data', [])
+    if not isinstance(positions, list) or len(positions) == 0:
+        print("✅ No hay posiciones abiertas. Watchdog omitido.")
+        return
+
+    print(f"📊 {len(positions)} posición(es) abierta(s) detectada(s)")
+
+    for pos in positions:
+        symbol = pos.get('symbol', '')
+        position_id = pos.get('positionId')
+        position_qty = float(
+            pos.get('positionQty') or pos.get('qty') or pos.get('size') or
+            pos.get('holdQty') or pos.get('positionSize') or 0
+        )
+        if position_qty <= 0:
+            continue
+
+        # Determinar dirección y precio de entrada
+        # Bitunix no siempre devuelve entry_price directamente, usamos avgPrice si existe
+        entry_price = float(pos.get('avgPrice') or pos.get('entryPrice') or 0)
+        if entry_price <= 0:
+            print(f"⚠️ {symbol}: no se pudo determinar entry_price. Omitido.")
+            continue
+
+        # Determinar lado: si positionQty > 0 es LONG, si < 0 es SHORT
+        # Bitunix usa valores positivos para ambos, necesitamos otra pista
+        # Usamos el campo 'side' o 'positionSide' si existe
+        side = pos.get('side') or pos.get('positionSide') or 'LONG'
+        action = 'LONG' if 'long' in str(side).lower() or position_qty > 0 else 'SHORT'
+
+        # Obtener SL actual de las órdenes TP/SL pendientes
+        sl_initial = entry_price * 0.95 if action == 'LONG' else entry_price * 1.05  # Fallback
+        orders = get_pending_tpsl_orders(symbol, position_id)
+        for o in orders:
+            if o.get('slPrice'):
+                try:
+                    sl_initial = float(o.get('slPrice'))
+                    break
+                except:
+                    pass
+
+        print(f"   📍 {symbol} {action} | Entry: {entry_price} | SL: {sl_initial} | Qty: {position_qty}")
+
+        # Lanzar monitor genérico
+        threading.Thread(
+            target=monitor_orphan_position,
+            args=(symbol, entry_price, action, position_id, sl_initial),
+            daemon=True
+        ).start()
+        print(f"   ✅ Monitor huérfano lanzado para {symbol}")
+
+    print("="*60 + "\n")
 
 # ════════════════════════════════════════════════════════════════════════════
 # RIESGO
@@ -502,7 +656,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         tp2_distance_pct = abs(tp2_price - entry_price) / entry_price * 100
         
         print(f"📈 TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%)")
-        print(f"🛡️ TP Safety: {tp_safety:.6f} (red lejana 15%)")
+        print(f"🛡️ TP Safety: {tp_safety:.6f} (1% más allá de TP2)")
         
         # ═══ CLASIFICACIÓN DE VOLATILIDAD (informativa) ═══
         vol_class = get_volatility_class(symbol)
@@ -592,7 +746,7 @@ def process_order(action, symbol, price, sl_raw=None, tp_raw=None):
 # ════════════════════════════════════════════════════════════════════════════
 @app.route('/', methods=['GET'])
 def index():
-    return 'SFP Bot v4.2 running!'
+    return 'SFP Bot v4.2.1 running!'
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -655,7 +809,11 @@ def webhook():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 10000))
-    print(f"🚀 SFP Bot v4.2 iniciando en puerto {port}")
+    print(f"🚀 SFP Bot v4.2.1 iniciando en puerto {port}")
     print(f"📊 Dirección: {TRADE_DIRECTION} | BE: {BE_ACTIVATION_PCT}% | Riesgo máx: {MAX_RISK_PCT}%")
     print(f"🚫 Pares pausados: {PAUSED_SYMBOLS}")
+    
+    # ═══ WATCHDOG: Escanear posiciones huérfanas al arrancar ═══
+    startup_watchdog()
+    
     app.run(host='0.0.0.0', port=port, debug=False)
