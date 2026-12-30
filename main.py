@@ -702,7 +702,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
             if tp3_price >= tp2_price:
                 tp3_price = entry_price + 3 * (tp1_price - entry_price)
     # === TP SAFETY: Red de seguridad (1% más allá de TP3) ===
-    tp_safety = tp3_price * (1.01 if action == 'LONG' else 0.99)
+        tp_safety = tp3_price * (1.01 if action == 'LONG' else 0.99)
         tp1_distance_pct = abs(tp1_distance) / entry_price * 100
         tp2_distance_pct = abs(tp2_price - entry_price) / entry_price * 100
         print(f"📈 TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%)")
