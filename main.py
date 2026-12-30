@@ -1,5 +1,8 @@
 from flask import Flask, request, jsonify
 import threading
+
+# === LOCK PARA SERIALIZAR SEÑALES (evita concurrencia) ===
+SIGNAL_LOCK = __import__('threading').Lock()
 import os
 import time
 import hashlib
@@ -126,7 +129,27 @@ def set_leverage(symbol, leverage):
         'symbol': symbol, 'leverage': leverage, 'marginCoin': 'USDT'}, auth=True)
     return result and result.get('code') == 0
 
-def get_price_precision(price):
+# === PRECISIONES POR SIMBOLO (price_decimals, qty_decimals) ===
+SYMBOL_PRECISION = {
+    'ETCUSDT':   (3, 2), 'SUIUSDT':   (4, 1), 'TIAUSDT':   (4, 1),
+    'ATOMUSDT':  (3, 2), 'COMPUSDT':  (2, 3), 'AVAXUSDT':  (3, 2),
+    'THETAUSDT': (4, 1), 'LDOUSDT':   (4, 1), 'RAYUSDT':   (3, 2),
+    'PIXELUSDT': (5, 0), 'WLDUSDT':   (4, 1), 'LTCUSDT':   (2, 3),
+    'ENSUSDT':   (3, 2), 'BTCUSDT':   (2, 3), 'ETHUSDT':   (2, 3),
+    'SOLUSDT':   (3, 2),
+}
+
+def _normalize_symbol(symbol):
+    s = symbol.upper().replace('.P', '')
+    if not s.endswith('USDT'):
+        s = s + 'USDT'
+    return s
+
+def get_price_precision(price, symbol=None):
+    if symbol:
+        sym = _normalize_symbol(symbol)
+        if sym in SYMBOL_PRECISION:
+            return SYMBOL_PRECISION[sym][0]
     if price >= 1000: return 2
     elif price >= 100: return 2
     elif price >= 10: return 2
@@ -135,6 +158,12 @@ def get_price_precision(price):
     elif price >= 0.01: return 5
     elif price >= 0.001: return 6
     else: return 7
+
+def get_qty_precision(symbol):
+    sym = _normalize_symbol(symbol)
+    if sym in SYMBOL_PRECISION:
+        return SYMBOL_PRECISION[sym][1]
+    return 2
 
 def place_order(symbol, side, qty, price=None, reduce_only=False):
     """Entrada MARKET o cierre parcial reduceOnly."""
@@ -148,7 +177,7 @@ def place_order(symbol, side, qty, price=None, reduce_only=False):
     symbol_variations = [symbol, symbol.replace('USDT', '-USDT'), symbol.replace('USDT', '_USDT')]
 
     if price is not None:
-        price = round(price, get_price_precision(price))
+        price = round(price, get_price_precision(price, symbol))
 
     qty_variations = [
         str(qty), f"{qty:.2f}", f"{qty:.3f}", f"{qty:.4f}",
@@ -224,8 +253,8 @@ def place_tp_sl_combined(symbol, position_id, sl_price, tp_price):
     """Coloca SL y TP juntos en una sola solicitud."""
     print(f"🛡️🎯 Colocando SL={sl_price} + TP={tp_price} para {symbol}...")
 
-    sl_rounded = round(sl_price, get_price_precision(sl_price))
-    tp_rounded = round(tp_price, get_price_precision(tp_price))
+    sl_rounded = round(sl_price, get_price_precision(sl_price, symbol))
+    tp_rounded = round(tp_price, get_price_precision(tp_price, symbol))
 
     for o in get_pending_tpsl_orders(symbol, position_id):
         oid = o.get('orderId')
@@ -315,12 +344,13 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
 
     tp1_distance_pct = abs(tp1_price - entry_price) / entry_price * 100
     tp2_distance_pct = abs(tp2_price - entry_price) / entry_price * 100
+    tp3_distance_pct = abs(tp3_price - entry_price) / entry_price * 100
     be_activation = min(BE_ACTIVATION_PCT, tp1_distance_pct * 0.5)
-    trailing_distance_pct = tp1_distance_pct * 0.5
+    trailing_distance_pct = 1.5  # Trailing fijo del 1.5% despues de TP2
     close_side = 'SELL' if action == 'LONG' else 'BUY'
 
     print(f"👁️ Monitor iniciado: {symbol} [{vol_class.upper()}]")
-    print(f"   Entry: {entry_price} | SL: {sl_initial} | TP1: {tp1_price} | TP2: {tp2_price}")
+    print(f"📊 TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%) | TP3: {tp3_price:.6f}")
     print(f"   BE: {be_activation:.2f}% | Trailing: {trailing_distance_pct:.2f}%")
     print(f"   Cierres: TP1=34% | TP2=33% | Runner=33%")
 
@@ -334,29 +364,27 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
     consecutive_pos_errors = 0
     consecutive_price_errors = 0
 
-    while consecutive_pos_errors < 5:
+    while consecutive_pos_errors < 15:
         try:
             pos_id, current_qty = get_position_id(symbol)
             if pos_id is None:
                 consecutive_pos_errors += 1
-                if consecutive_pos_errors >= 5:
-                    print(f"✅ {symbol} cerrada o API caída 5x. Monitor finaliza.")
+                if consecutive_pos_errors >= 15:
+                    print(f"✅ {symbol} cerrada o API caída 15x. Monitor finaliza.")
                     break
                 time.sleep(10)
                 continue
             consecutive_pos_errors = 0
             remaining_qty = current_qty
-
             current_price = get_current_price(symbol)
             if not current_price:
                 consecutive_price_errors += 1
-                if consecutive_price_errors >= 5:
-                    print(f"⚠️ API de precios caída 5x. Monitor finaliza.")
+                if consecutive_price_errors >= 15:
+                    print(f"⚠️ API de precios caída 515x. Monitor finaliza.")
                     break
                 time.sleep(10)
                 continue
             consecutive_price_errors = 0
-
             if action == 'LONG':
                 pnl_pct = ((current_price - entry_price) / entry_price) * 100
                 if current_price > highest_price:
@@ -365,59 +393,46 @@ def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_pric
                 pnl_pct = ((entry_price - current_price) / entry_price) * 100
                 if current_price < lowest_price:
                     lowest_price = current_price
-
             # FASE 1: BE
             if not be_activated and pnl_pct >= be_activation:
                 print(f"🛡️ BE ACTIVADO (PnL {pnl_pct:.2f}%). SL → {be_price:.6f}")
                 if place_tp_sl_combined(symbol, pos_id, be_price, tp_safety):
                     be_activated = True
                     current_sl = be_price
-
-            # FASE 2: TP1 (34%)
+            # FASE 2: TP1 ejecutado por Bitunix - mover SL a TP1
             if not tp1_activated and pnl_pct >= tp1_distance_pct:
-                qty_to_close = round(initial_qty * 0.34, get_price_precision(current_price))
-                print(f"🎯 TP1 (PnL {pnl_pct:.2f}%). Cierre {qty_to_close} (34%)")
-                place_order(symbol, close_side, qty_to_close, reduce_only=True)
-                tp1_activated = True
-                time.sleep(2)
-                pos_id, remaining_qty = get_position_id(symbol)
-
-            # FASE 3: TP2 (33%) + SL a TP1
-            if tp1_activated and not tp2_activated and pnl_pct >= tp2_distance_pct:
-                qty_to_close = round(initial_qty * 0.33, get_price_precision(current_price))
-                print(f"🎯 TP2 (PnL {pnl_pct:.2f}%). Cierre {qty_to_close} (33%). SL → TP1 {tp1_price:.6f}")
-                place_order(symbol, close_side, qty_to_close, reduce_only=True)
-                tp2_activated = True
-                time.sleep(2)
-                pos_id, remaining_qty = get_position_id(symbol)
-                if pos_id:
-                    place_tp_sl_combined(symbol, pos_id, tp1_price, tp_safety)
+                print(f"TP1 alcanzado (PnL {pnl_pct:.2f}%). SL -> TP1 {tp1_price:.6f}")
+                if place_tp_sl_combined(symbol, pos_id, tp1_price, tp_safety):
+                    tp1_activated = True
                     current_sl = tp1_price
+            # FASE 3: TP2 ejecutado por Bitunix - mover SL a TP2 + activar trailing
+            if tp1_activated and not tp2_activated and pnl_pct >= tp2_distance_pct:
+                print(f"TP2 alcanzado (PnL {pnl_pct:.2f}%). SL -> TP2 {tp2_price:.6f}")
+                if place_tp_sl_combined(symbol, pos_id, tp2_price, tp_safety):
+                    tp2_activated = True
+                    current_sl = tp2_price
                     runner_active = True
+                    print(f"Runner activado. Trailing 1.5%")
                     print(f"🏃 Runner activado. Trailing {trailing_distance_pct:.2f}%")
-
-            # FASE 4: Runner trailing
-            if runner_active and remaining_qty > 0:
-                if action == 'LONG':
-                    new_sl = highest_price * (1 - trailing_distance_pct / 100)
-                    if new_sl > current_sl:
-                        print(f"📈 Trailing: {current_sl:.6f} → {new_sl:.6f}")
-                        place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
-                        current_sl = new_sl
-                else:
-                    new_sl = lowest_price * (1 + trailing_distance_pct / 100)
-                    if new_sl < current_sl:
-                        print(f"📉 Trailing: {current_sl:.6f} → {new_sl:.6f}")
-                        place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
-                        current_sl = new_sl
-
-            time.sleep(10)
+                # FASE 4: Runner trailing
+                if runner_active and remaining_qty > 0:
+                    if action == 'LONG':
+                        new_sl = highest_price * (1 - trailing_distance_pct / 100)
+                        if new_sl > current_sl:
+                            print(f"📈 Trailing: {current_sl:.6f} → {new_sl:.6f}")
+                            place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
+                            current_sl = new_sl
+                    else:
+                        new_sl = lowest_price * (1 + trailing_distance_pct / 100)
+                        if new_sl < current_sl:
+                            print(f"📉 Trailing: {current_sl:.6f} → {new_sl:.6f}")
+                            place_tp_sl_combined(symbol, pos_id, new_sl, tp_safety)
+                            current_sl = new_sl
+                time.sleep(10)
         except Exception as e:
             print(f"⚠️ Error monitor: {e}")
             time.sleep(10)
-
     print(f"🏁 Monitor finalizado {symbol}")
-
 # ════════════════════════════════════════════════════════════════════════════
 # WATCHDOG: Monitor genérico para posiciones huérfanas (al arrancar)
 # ════════════════════════════════════════════════════════════════════════════
@@ -592,7 +607,40 @@ def convert_symbol(symbol):
     symbol_map = {'ZAMAUSDT': 'ZAMALUSDT'}
     return symbol_map.get(symbol, symbol)
 
-def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
+
+def place_partial_orders(symbol, action, position_qty, tp1_price, tp2_price, tp3_price):
+    """Coloca 3 ordenes LIMIT reduceOnly para TP1 (34%), TP2 (33%), TP3 (33%)."""
+    close_side = 'SELL' if action == 'LONG' else 'BUY'
+    qty_precision = get_qty_precision(symbol)
+    
+    qty_tp1 = round(position_qty * 0.34, qty_precision)
+    qty_tp2 = round(position_qty * 0.33, qty_precision)
+    qty_tp3 = round(position_qty * 0.33, qty_precision)
+    
+    print(f"Colocando ordenes parciales nativas:")
+    print(f"   TP1: {qty_tp1} {symbol} @ {tp1_price} (34%)")
+    print(f"   TP2: {qty_tp2} {symbol} @ {tp2_price} (33%)")
+    print(f"   TP3: {qty_tp3} {symbol} @ {tp3_price} (33%)")
+    
+    result1 = place_order(symbol, close_side, qty_tp1, price=tp1_price, reduce_only=True)
+    if not result1:
+        print(f"Fallo TP1")
+        return False
+    
+    result2 = place_order(symbol, close_side, qty_tp2, price=tp2_price, reduce_only=True)
+    if not result2:
+        print(f"Fallo TP2")
+        return False
+    
+    result3 = place_order(symbol, close_side, qty_tp3, price=tp3_price, reduce_only=True)
+    if not result3:
+        print(f"Fallo TP3")
+        return False
+    
+    print(f"3 ordenes parciales colocadas correctamente")
+    return True
+
+def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2_raw=None, tp3_raw=None):
     try:
         print(f"\n{'='*60}")
         print(f"🚀 Ejecución: {action} {raw_symbol} @ {entry_price} | Entrada: {ENTRY_ORDER_TYPE}")
@@ -639,22 +687,24 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
         if action == 'SHORT' and tp1_price >= entry_price:
             print(f"❌ TP {tp1_price} >= entry {entry_price} para SHORT. Abortada.")
             return
-        
-        # ═══ TP2 = Entry + 2×(TP1 - Entry) ═══
-        tp1_distance = tp1_price - entry_price
-        tp2_price = entry_price + 2 * tp1_distance
-        
-        # Limitar TP2 a máximo 10% desde entry
-        max_tp2_distance = entry_price * 0.10
-        if abs(tp2_price - entry_price) > max_tp2_distance:
-            tp2_price = entry_price + (max_tp2_distance if tp1_distance > 0 else -max_tp2_distance)
-        
-        # ═══ TP SAFETY: Red de seguridad (1% más allá de TP2) ═══
-        tp_safety = tp2_price * (1.01 if action == 'LONG' else 0.99)
-        
+        # === TP2 y TP3 DEL WEBHOOK (niveles de liquidez) ===
+        tp2_price = safe_float(tp2_raw) if tp2_raw else (entry_price + 2 * (tp1_price - entry_price))
+        tp3_price = safe_float(tp3_raw) if tp3_raw else (entry_price + 3 * (tp1_price - entry_price))
+    # Validar que TP2 y TP3 tengan sentido
+        if action == 'LONG':
+            if tp2_price <= tp1_price:
+            tp2_price = entry_price + 2 * (tp1_price - entry_price)
+            if tp3_price <= tp2_price:
+            tp3_price = entry_price + 3 * (tp1_price - entry_price)
+            else:
+            if tp2_price >= tp1_price:
+            tp2_price = entry_price + 2 * (tp1_price - entry_price)
+            if tp3_price >= tp2_price:
+            tp3_price = entry_price + 3 * (tp1_price - entry_price)
+    # === TP SAFETY: Red de seguridad (1% más allá de TP3) ===
+    tp_safety = tp3_price * (1.01 if action == 'LONG' else 0.99)
         tp1_distance_pct = abs(tp1_distance) / entry_price * 100
         tp2_distance_pct = abs(tp2_price - entry_price) / entry_price * 100
-        
         print(f"📈 TP1: {tp1_price:.6f} ({tp1_distance_pct:.2f}%) | TP2: {tp2_price:.6f} ({tp2_distance_pct:.2f}%)")
         print(f"🛡️ TP Safety: {tp_safety:.6f} (1% más allá de TP2)")
         
@@ -709,6 +759,9 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
 
         # ═══ COLOCAR SL INICIAL + TP SAFETY (red lejana) ═══
         place_tp_sl_combined(actual_symbol, position_id, sl_final, tp_safety)
+    
+    # === COLOCAR 3 ORDENES PARCIALES NATIVAS ===
+    place_partial_orders(actual_symbol, action, position_qty, tp1_price, tp2_price, tp3_price)
 
         # ═══ VERIFICACIÓN ═══
         sl_ok, tp_ok = verify_sltp_placed(actual_symbol, position_id, sl_final, tp_safety)
@@ -725,19 +778,32 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None):
             print(f"✅✅ TRADE INICIADO: {action} {symbol} | Entry: {entry_price} | SL: {sl_final} | TP1: {tp1_price} | TP2: {tp2_price}")
         else:
             print(f"⚠️ TRADE INICIADO PERO SL/TP NO VERIFICADOS: {action} {symbol}")
+        print("Cerrando posicion de emergencia (sin SL verificado)...")
+        try:
+            close_side = 'SELL' if action == 'LONG' else 'BUY'
+            place_order(actual_symbol, close_side, position_qty, reduce_only=True)
+        except Exception as e:
+            print(f"Fallo cierre de emergencia: {e}")
+        return
 
     except Exception as e:
         print(f"❌ Error execute_order: {e}")
         import traceback
         traceback.print_exc()
 
-def process_order(action, symbol, price, sl_raw=None, tp_raw=None):
+def process_order(action, symbol, price, sl_raw=None, tp_raw=None, tp2_raw=None, tp3_raw=None):
     print(f"\n🔔 Process: {action} {symbol} {price} SL={sl_raw} TP={tp_raw}")
+
+def _execute_with_lock(action, symbol, price, sl_raw, tp_raw, tp2_raw=None, tp3_raw=None):
+    """Wrapper que serializa la ejecución con SIGNAL_LOCK."""
+    with SIGNAL_LOCK:
+        execute_order(action, symbol, price, sl_raw, tp_raw, tp2_raw, tp3_raw)
+
     if not BITUNIX_API_KEY:
         print("❌ Faltan API Keys"); return
     threading.Thread(
-        target=execute_order,
-        args=(action, symbol, float(price), sl_raw, tp_raw),
+        target=_execute_with_lock,
+        args=(action, symbol, float(price), sl_raw, tp_raw, tp2_raw, tp3_raw),
         daemon=True
     ).start()
 
@@ -763,46 +829,60 @@ def debug_tpsl():
 def webhook():
     try:
         message = request.get_data(as_text=True).strip()
-        print(f"📨 Webhook: {message}")
+        print(f"[{time.strftime('%H:%M:%S')}] Webhook: recibido {message}")
         parts = message.split('|')
 
         if len(parts) >= 3 and parts[0].upper() == 'SFP':
             sfp_type = parts[1].upper()
             action = parts[2].upper()
-            
-            if len(parts) >= 7:
+
+            if len(parts) >= 9:
                 symbol = parts[3].strip()
                 price = parts[4].strip()
                 sl_raw = parts[5].strip()
                 tp_raw = parts[6].strip()
-                print(f"✅ SFP {sfp_type} {action} {symbol} @{price} SL={sl_raw} TP={tp_raw}")
+                tp2_raw = parts[7].strip()
+                tp3_raw = parts[8].strip()
+                print(f"SFP {sfp_type} {action} {symbol} @{price} SL={sl_raw} TP1={tp_raw} TP2={tp2_raw} TP3={tp3_raw}")
+            elif len(parts) >= 7:
+                symbol = parts[3].strip()
+                price = parts[4].strip()
+                sl_raw = parts[5].strip()
+                tp_raw = parts[6].strip()
+                tp2_raw = None
+                tp3_raw = None
+                print(f"SFP {sfp_type} {action} {symbol} @{price} SL={sl_raw} TP1={tp_raw} (sin TP2/TP3)")
             elif len(parts) >= 5:
                 symbol = parts[3].strip()
                 price = parts[4].strip()
                 sl_raw = parts[5].strip() if len(parts) >= 6 else None
                 tp_raw = None
-                print(f"⚠️ SFP {sfp_type} formato antiguo {action} {symbol} @{price}")
+                tp2_raw = None
+                tp3_raw = None
+                print(f"SFP {sfp_type} formato antiguo {action} {symbol} @{price}")
             else:
-                print(f"⚠️ Formato SFP incompleto: {message}")
+                print(f"Formato SFP incompleto: {message}")
                 return jsonify({'status': 'error', 'message': 'Formato incompleto'}), 400
 
             if SFP_ALERT_MODE == 'BOTH' or SFP_ALERT_MODE == sfp_type:
-                threading.Thread(target=process_order,
-                                 args=(action, symbol, price, sl_raw, tp_raw)).start()
+                threading.Thread(target=process_order, args=(action, symbol, price, sl_raw, tp_raw, tp2_raw, tp3_raw)).start()
                 return jsonify({'status': 'success', 'type': sfp_type}), 200
-            print(f"ℹ️ SFP {sfp_type} ignorado")
+            print(f"SFP {sfp_type} ignorado")
             return jsonify({'status': 'ignored', 'type': sfp_type}), 200
 
         elif len(parts) >= 3 and parts[0].upper() in ['LONG', 'SHORT']:
             action = parts[0].upper()
             symbol = parts[1].strip()
             price = parts[2].strip()
-            print(f"✅ Acción legacy: {action}")
-            threading.Thread(target=process_order,
-                             args=(action, symbol, price, None, None)).start()
+            print(f"AcciM-3n legacy: {action}")
+            threading.Thread(target=process_order, args=(action, symbol, price, None, None)).start()
             return jsonify({'status': 'success'}), 200
 
         return jsonify({'status': 'error', 'message': 'Formato no reconocido'}), 400
+
+    except Exception as e:
+        print(f"Error webhook: {e}")
+        return jsonify({'status': 'error', 'message': str(e)}), 500
     except Exception as e:
         print(f"❌ Error webhook: {e}")
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -816,4 +896,4 @@ if __name__ == '__main__':
     # ═══ WATCHDOG: Escanear posiciones huérfanas al arrancar ═══
     startup_watchdog()
     
-    app.run(host='0.0.0.0', port=port, debug=False)
+    app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
