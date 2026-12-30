@@ -690,16 +690,16 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
         # === TP2 y TP3 DEL WEBHOOK (niveles de liquidez) ===
         tp2_price = safe_float(tp2_raw) if tp2_raw else (entry_price + 2 * (tp1_price - entry_price))
         tp3_price = safe_float(tp3_raw) if tp3_raw else (entry_price + 3 * (tp1_price - entry_price))
-    # Validar que TP2 y TP3 tengan sentido
+        # Validar que TP2 y TP3 tengan sentido
         if action == 'LONG':
-            if tp2_price <= tp1_price:
+        if tp2_price <= tp1_price:
             tp2_price = entry_price + 2 * (tp1_price - entry_price)
-            if tp3_price <= tp2_price:
+        if tp3_price <= tp2_price:
             tp3_price = entry_price + 3 * (tp1_price - entry_price)
-            else:
-            if tp2_price >= tp1_price:
+        else:
+        if tp2_price >= tp1_price:
             tp2_price = entry_price + 2 * (tp1_price - entry_price)
-            if tp3_price >= tp2_price:
+        if tp3_price >= tp2_price:
             tp3_price = entry_price + 3 * (tp1_price - entry_price)
     # === TP SAFETY: Red de seguridad (1% más allá de TP3) ===
     tp_safety = tp3_price * (1.01 if action == 'LONG' else 0.99)
