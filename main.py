@@ -761,7 +761,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
         place_tp_sl_combined(actual_symbol, position_id, sl_final, tp_safety)
     
     # === COLOCAR 3 ORDENES PARCIALES NATIVAS ===
-    place_partial_orders(actual_symbol, action, position_qty, tp1_price, tp2_price, tp3_price)
+        place_partial_orders(actual_symbol, action, position_qty, tp1_price, tp2_price, tp3_price)
 
         # ═══ VERIFICACIÓN ═══
         sl_ok, tp_ok = verify_sltp_placed(actual_symbol, position_id, sl_final, tp_safety)
