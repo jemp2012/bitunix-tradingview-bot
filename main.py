@@ -778,13 +778,13 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
             print(f"✅✅ TRADE INICIADO: {action} {symbol} | Entry: {entry_price} | SL: {sl_final} | TP1: {tp1_price} | TP2: {tp2_price}")
         else:
             print(f"⚠️ TRADE INICIADO PERO SL/TP NO VERIFICADOS: {action} {symbol}")
-        print("Cerrando posicion de emergencia (sin SL verificado)...")
-        try:
-            close_side = 'SELL' if action == 'LONG' else 'BUY'
-            place_order(actual_symbol, close_side, position_qty, reduce_only=True)
-        except Exception as e:
-            print(f"Fallo cierre de emergencia: {e}")
-        return
+            print("Cerrando posicion de emergencia (sin SL verificado)...")
+            try:
+                close_side = 'SELL' if action == 'LONG' else 'BUY'
+                place_order(actual_symbol, close_side, position_qty, reduce_only=True)
+            except Exception as e:
+                print(f"Fallo cierre de emergencia: {e}")
+            return
 
     except Exception as e:
         print(f"❌ Error execute_order: {e}")
