@@ -805,7 +805,7 @@ def process_order(action, symbol, price, sl_raw, tp_raw, tp2_raw=None, tp3_raw=N
         symbol = symbol[:-2]  # Solo quitar el sufijo
     # Si no termina en USDT, agregarlo
     if not symbol.endswith('USDT'):
-        symbol = symbol + 'USDT''
+        symbol = symbol + 'USDT'
 
     try:
         price_f = float(price)
