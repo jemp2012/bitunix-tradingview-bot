@@ -37,6 +37,8 @@ FEE_BUFFER_PCT = float(os.environ.get('FEE_BUFFER_PCT', '0.2'))
 # ═══ FILTRO DE SIZING ═══
 MAX_RISK_PCT = float(os.environ.get('MAX_RISK_PCT', '2.0'))
 
+PAUSED_SYMBOLS = []  # Lista de símbolos pausados (vacía = todos activos)
+
 # ════════════════════════════════════════════════════════════════════════════
 # CLASIFICACIÓN DE VOLATILIDAD (solo informativa, no gobierna TP)
 # ════════════════════════════════════════════════════════════════════════════
