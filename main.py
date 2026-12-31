@@ -769,7 +769,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
         # ═══ INICIAR MONITOR ROBUSTO CON TP ESCALONADO ═══
         threading.Thread(
             target=monitor_trade,
-            args=(actual_symbol, entry_price, action, position_id, sl_final, tp1_price, tp2_price, vol_class, tp_safety),
+            args=(actual_symbol, entry_price, action, position_id, sl_final, tp1_price, tp2_price, tp3_price, vol_class, tp_safety),
             daemon=True
         ).start()
 
