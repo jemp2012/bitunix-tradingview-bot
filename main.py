@@ -791,8 +791,8 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
         import traceback
         traceback.print_exc()
 
-def process_order(action, symbol, price, sl_raw=None, tp_raw=None, tp2_raw=None, tp3_raw=None):
-    print(f"\n🔔 Process: {action} {symbol} {price} SL={sl_raw} TP={tp_raw}")
+def process_order(action, symbol, price, sl_raw, tp_raw, tp2_raw=None, tp3_raw=None):
+    print(f"⚠️ Process: {action} {symbol} {price} SL={sl_raw} TP1={tp_raw} TP2={tp2_raw} TP3={tp3_raw}") print(f"\n🔔 Process: {action} {symbol} {price} SL={sl_raw} TP={tp_raw}")
 
 def _execute_with_lock(action, symbol, price, sl_raw, tp_raw, tp2_raw=None, tp3_raw=None):
     """Wrapper que serializa la ejecución con SIGNAL_LOCK."""
