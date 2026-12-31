@@ -800,11 +800,12 @@ def process_order(action, symbol, price, sl_raw, tp_raw, tp2_raw=None, tp3_raw=N
         print("❌ Faltan API Keys")
         return
 
-    # Limpiar sufijo .P de TradingView (ej: LTCUSD.P -> LTCUSDT)
-    if symbol.endswith('.P'):
-        symbol = symbol[:-2] + 'USDT'
-    elif symbol.endswith('.D'):
-        symbol = symbol[:-2] + 'USDT'
+        # Limpiar sufijo .P/.D de TradingView
+    if symbol.endswith('.P') or symbol.endswith('.D'):
+        symbol = symbol[:-2]  # Solo quitar el sufijo
+    # Si no termina en USDT, agregarlo
+    if not symbol.endswith('USDT'):
+        symbol = symbol + 'USDT''
 
     try:
         price_f = float(price)
