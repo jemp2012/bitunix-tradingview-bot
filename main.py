@@ -792,20 +792,36 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
         traceback.print_exc()
 
 def process_order(action, symbol, price, sl_raw, tp_raw, tp2_raw=None, tp3_raw=None):
-    print(f"⚠️ Process: {action} {symbol} {price} SL={sl_raw} TP1={tp_raw} TP2={tp2_raw} TP3={tp3_raw}") print(f"\n🔔 Process: {action} {symbol} {price} SL={sl_raw} TP={tp_raw}")
+    """Punto de entrada del webhook. Valida y encola la orden."""
+    print(f"⚠️ Process: {action} {symbol} {price} SL={sl_raw} TP1={tp_raw} TP2={tp2_raw} TP3={tp3_raw}")
+
+    if not BITUNIX_API_KEY:
+        print("❌ Faltan API Keys")
+        return
+
+    # Limpiar sufijo .P de TradingView (ej: LTCUSD.P -> LTCUSDT)
+    if symbol.endswith('.P'):
+        symbol = symbol[:-2] + 'USDT'
+    elif symbol.endswith('.D'):
+        symbol = symbol[:-2] + 'USDT'
+
+    try:
+        price_f = float(price)
+    except (ValueError, TypeError):
+        print(f"❌ Precio inválido: {price}")
+        return
+
+    threading.Thread(
+        target=_execute_with_lock,
+        args=(action, symbol, price_f, sl_raw, tp_raw, tp2_raw, tp3_raw),
+        daemon=True
+    ).start()
+
 
 def _execute_with_lock(action, symbol, price, sl_raw, tp_raw, tp2_raw=None, tp3_raw=None):
     """Wrapper que serializa la ejecución con SIGNAL_LOCK."""
     with SIGNAL_LOCK:
         execute_order(action, symbol, price, sl_raw, tp_raw, tp2_raw, tp3_raw)
-
-    if not BITUNIX_API_KEY:
-        print("❌ Faltan API Keys"); return
-    threading.Thread(
-        target=_execute_with_lock,
-        args=(action, symbol, float(price), sl_raw, tp_raw, tp2_raw, tp3_raw),
-        daemon=True
-    ).start()
 
 # ════════════════════════════════════════════════════════════════════════════
 # WEBHOOKS
