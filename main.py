@@ -37,9 +37,6 @@ FEE_BUFFER_PCT = float(os.environ.get('FEE_BUFFER_PCT', '0.2'))
 # ═══ FILTRO DE SIZING ═══
 MAX_RISK_PCT = float(os.environ.get('MAX_RISK_PCT', '2.0'))
 
-# ═══ PARES PAUSADOS ═══
-PAUSED_SYMBOLS = [s.strip() for s in os.environ.get('PAUSED_SYMBOLS', 'AAVEUSDT').split(',') if s.strip()]
-
 # ════════════════════════════════════════════════════════════════════════════
 # CLASIFICACIÓN DE VOLATILIDAD (solo informativa, no gobierna TP)
 # ════════════════════════════════════════════════════════════════════════════
@@ -330,7 +327,7 @@ def verify_sltp_placed(symbol, position_id, sl_price, tp_price):
 # ════════════════════════════════════════════════════════════════════════════
 # MONITOREO ROBUSTO CON TP ESCALONADO + BE + TRAILING
 # ════════════════════════════════════════════════════════════════════════════
-def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_price, tp2_price, vol_class, tp_safety):
+def monitor_trade(symbol, entry_price, action, position_id, sl_initial, tp1_price, tp2_price, tp3_price, vol_class, tp_safety):
     """
     Monitor robusto: tolera 5 fallos de API seguidos antes de rendirse.
     - BE al 0.75% (o 50% de distancia a TP1)
