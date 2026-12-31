@@ -688,6 +688,7 @@ def execute_order(action, raw_symbol, entry_price, sl_raw=None, tp_raw=None, tp2
             print(f"❌ TP {tp1_price} >= entry {entry_price} para SHORT. Abortada.")
             return
         # === TP2 y TP3 DEL WEBHOOK (niveles de liquidez) ===
+        tp1_distance = tp1_price - entry_price
         tp2_price = safe_float(tp2_raw) if tp2_raw else (entry_price + 2 * (tp1_price - entry_price))
         tp3_price = safe_float(tp3_raw) if tp3_raw else (entry_price + 3 * (tp1_price - entry_price))
         # Validar que TP2 y TP3 tengan sentido
