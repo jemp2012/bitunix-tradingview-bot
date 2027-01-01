@@ -19,7 +19,7 @@ BITUNIX_API_KEY = os.environ.get('BITUNIX_API_KEY', '')
 BITUNIX_SECRET_KEY = os.environ.get('BITUNIX_SECRET_KEY', '')
 BITUNIX_BASE_URL = 'https://fapi.bitunix.com'
 
-POSITION_SIZE_PERCENT = float(os.environ.get('POSITION_SIZE_PERCENT', '1.0'))
+POSITION_SIZE_PERCENT = float(os.environ.get('POSITION_SIZE_PERCENT', '0.5'))
 LEVERAGE = int(os.environ.get('LEVERAGE', '20'))
 SFP_ALERT_MODE = os.environ.get('SFP_ALERT_MODE', 'CONFIRMATION')
 
